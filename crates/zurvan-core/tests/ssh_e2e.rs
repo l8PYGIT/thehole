@@ -317,7 +317,7 @@ async fn zurvan_core_openssh_sshd_real_interop_e2e() {
         .arg(&sshd_config_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
         .unwrap();

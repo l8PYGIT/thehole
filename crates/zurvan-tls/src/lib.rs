@@ -35,6 +35,15 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn short_ids_are_ascii_hex_and_errors_redact_input() {
+        for invalid in ["", "  ", "abc", "aé1", "f01122334455667788", "zz11"] {
+            let result = parse_short_id_hex(invalid);
+            assert!(result.is_err_and(|e| invalid.trim().is_empty() || !e.to_string().contains(invalid)));
+        }
+        assert_eq!(parse_short_id_hex("abCD").ok(), Some([0xab, 0xcd, 0, 0, 0, 0, 0, 0]));
+    }
+
     #[tokio::test]
     async fn tls13_negotiates_x25519mlkem768_and_supports_sni_hot_reload() {
         let (cert_a, key_a) =
@@ -231,3 +240,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(target_os = "linux")]
+mod worker;

@@ -4220,7 +4220,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zurvan-api"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "bytes",
  "dashmap",
@@ -4242,7 +4242,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-cli"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "base64",
  "clap",
@@ -4270,7 +4270,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-common"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "bytes",
  "criterion",
@@ -4285,7 +4285,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-config"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "base64",
  "ipnet",
@@ -4302,7 +4302,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-core"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "arc-swap",
  "base64",
@@ -4335,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-crypto"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "aws-lc-rs",
@@ -4357,7 +4357,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-dns"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "base64",
  "dashmap",
@@ -4379,7 +4379,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-ffi"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4393,7 +4393,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-net"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "libc",
  "socket2",
@@ -4407,7 +4407,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-proto"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4444,7 +4444,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-route"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4472,7 +4472,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-tls"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "arc-swap",
  "base64",
@@ -4482,8 +4482,10 @@ dependencies = [
  "md-5",
  "rand 0.8.8",
  "rcgen",
+ "rustix",
  "rustls",
  "rustls-pemfile",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
@@ -4498,7 +4500,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-transport"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64",
@@ -4535,7 +4537,7 @@ dependencies = [
 
 [[package]]
 name = "zurvan-tun"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "bytes",
  "dashmap",

@@ -105,15 +105,15 @@ pub fn open_session_id(
 
 pub fn parse_short_id_hex(hex: &str) -> Result<[u8; 8]> {
     let clean = hex.trim();
-    if clean.len() > 16 || !clean.len().is_multiple_of(2) {
-        return Err(ZurvanError::Protocol(format!(
-            "invalid REALITY short_id hex '{hex}' (must be even length <= 16 hex chars)"
-        )));
+    if clean.is_empty() || clean.len() > 16 || !clean.len().is_multiple_of(2) || !clean.is_ascii() {
+        return Err(ZurvanError::Protocol(
+            "REALITY short ID requires an even number of hex digits from 2 to 16".into(),
+        ));
     }
     let mut out = [0_u8; 8];
     for i in 0..(clean.len() / 2) {
         out[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).map_err(|_| {
-            ZurvanError::Protocol(format!("invalid hex digit in REALITY short_id '{hex}'"))
+            ZurvanError::Protocol("invalid hex digit in REALITY short ID".into())
         })?;
     }
     Ok(out)
@@ -158,6 +158,8 @@ impl std::fmt::Debug for RealityAcceptOutcome {
 
 #[derive(Debug)]
 pub struct RealityServer {
+    #[cfg(target_os = "linux")]
+    worker: Option<std::sync::Mutex<crate::worker::Worker>>,
     config: RealityServerConfig,
     keypair: X25519Keypair,
     replay_filter: ReplayFilter,
@@ -170,7 +172,23 @@ impl RealityServer {
         Self {
             config,
             keypair,
+            #[cfg(target_os = "linux")]
+            worker: None,
             replay_filter: ReplayFilter::new(window, 65_536),
+        }
+    }
+
+    pub fn for_listener(config: RealityServerConfig) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let worker = crate::worker::Worker::for_listener(&config)?;
+            let mut server = Self::new(config);
+            server.worker = worker;
+            Ok(server)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self::new(config))
         }
     }
 
@@ -183,6 +201,10 @@ impl RealityServer {
         mut stream: BoxedStream,
         cancel: CancellationToken,
     ) -> Result<RealityAcceptOutcome> {
+        #[cfg(target_os = "linux")]
+        if let Some(worker) = &self.worker {
+            return crate::worker::Worker::accept(worker, &self.config, stream, cancel).await;
+        }
         let mut peek_buf = vec![0_u8; MAX_CLIENT_HELLO_BYTES];
         let mut total_read =
             match tokio::time::timeout(self.config.handshake_timeout, stream.read(&mut peek_buf))

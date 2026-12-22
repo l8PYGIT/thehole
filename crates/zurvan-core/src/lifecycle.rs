@@ -2054,10 +2054,16 @@ fn build_vless_server_security(tls: Option<&TlsServerConfig>) -> Result<VlessSer
                 short_ids.push(zurvan_tls::parse_short_id_hex(sid.expose())?);
             }
         }
-        let server_names = t
-            .server_name
-            .clone()
-            .map_or_else(|| vec![r.handshake_server.clone()], |s| vec![s]);
+        let server_names = if r.server_names.is_empty() {
+            vec![t.server_name.clone().unwrap_or_else(|| r.handshake_server.clone())]
+        } else {
+            r.server_names.clone()
+        };
+        if short_ids.is_empty() || server_names.iter().any(|name| name.trim().is_empty()) {
+            return Err(ZurvanError::Protocol(
+                "REALITY requires a non-empty short ID and server name".into(),
+            ));
+        }
         let dest = (r.handshake_server.as_str(), r.handshake_port)
             .to_socket_addrs()
             .map_err(|e| {
@@ -2073,14 +2079,14 @@ fn build_vless_server_security(tls: Option<&TlsServerConfig>) -> Result<VlessSer
                     r.handshake_server, r.handshake_port
                 ))
             })?;
-        let srv = zurvan_tls::RealityServer::new(zurvan_tls::RealityServerConfig {
+        let srv = zurvan_tls::RealityServer::for_listener(zurvan_tls::RealityServerConfig {
             private_key: zurvan_crypto::SecretKey::new(key_bytes),
             short_ids,
             dest,
             server_names,
             max_time_diff_secs: 60,
             handshake_timeout: Duration::from_secs(10),
-        });
+        })?;
         return Ok(VlessServerSecurity::Reality(Arc::new(srv)));
     }
     match build_tls_server_opt(Some(t))? {

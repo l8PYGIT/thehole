@@ -30,3 +30,7 @@ zurvan-common.workspace = true
 zurvan-crypto.workspace = true
 zurvan-net.workspace = true
 zurvan-route.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["net"] }
+serde_json.workspace = true

@@ -1,11 +1,11 @@
-## Paired release v0.2.0-rc.1
+## Paired release v0.2.0-rc.2
 
-This candidate targets Linux x86_64 with glibc 2.39 or newer. Use the same version of [Gozar](https://github.com/l8PYGIT/gozar/releases/tag/v0.2.0-rc.1), its agent and [thehole](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0-rc.1). Download each archive and SHA256SUMS to a separate directory. Verify the archive before extraction. Checksums detect corruption and are unsigned.
+This candidate targets Linux x86_64 with glibc 2.39 or newer. Use the same version of [Gozar](https://github.com/l8PYGIT/gozar/releases/tag/v0.2.0-rc.2), its agent and [thehole](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0-rc.2). Download each archive and SHA256SUMS to a separate directory. Verify the archive before extraction. Checksums detect corruption and are unsigned.
 
 ```bash
 sha256sum --strict -c SHA256SUMS
-tar -xzf thehole-v0.2.0-rc.1-linux-x86_64.tar.gz
-bash thehole-v0.2.0-rc.1-linux-x86_64/install.sh
+tar -xzf thehole-v0.2.0-rc.2-linux-x86_64.tar.gz
+bash thehole-v0.2.0-rc.2-linux-x86_64/install.sh
 ```
 
 The installer verifies the extracted files and switches the per-product `current` symlink under `$HOME/.local/opt` or `$PREFIX`. It never starts a service. Archive names use the fork brands. Installed binaries also have legacy aliases. Build from the tagged source on older systems.
@@ -24,9 +24,17 @@ A core reserves quota in SQLite before forwarding and confirms the accepted byte
 
 Back up the controller database, vault key, configurations and node ledgers together using a consistent SQLite backup or a clean shutdown. Migration 0011 assigns existing users to the local node and records the existing usage baseline. Keep the old binaries and a pre-migration backup. Rollback requires restoring a compatible data set, reconciling intervening usage and waiting for outstanding grants to expire. Replacing a pinned ledger stops renewal. Never delete ledger pins to reset counters.
 
+## REALITY and node acknowledgements
+
+Use the paired panel, agent and core. The Linux archive includes a required sibling executable named `thehole-reality` and third-party notices. Build it with Go 1.27 using `bash packaging/reality/build.sh` in the core checkout before packaging. The core passes accepted connections to the pinned XTLS REALITY implementation over a private Unix socket. The worker opens no additional listening port. Keep the installation directory writable only by trusted operators. Replacing a failed worker allows new connections. Clients on that worker must reconnect.
+
+Configure a valid TLS destination, DNS server names, an X25519 private key and one or more even-length hex short IDs of up to 16 digits. Gozar derives the public key for subscriptions. Keep node clocks synchronized. Do not copy private keys into client profiles.
+
+An agent now confirms the latest lease after the core accepts it and any changed configuration is persisted. An old agent cannot confirm these leases. The controller only advertises managed grants with an active confirmation and matching inbound settings. Confirmations are in memory. Subscriptions may be empty after a controller restart until renewal. If a node disconnects, a previous confirmation may remain visible until its expiration. A successful provisioning request alone does not establish edge availability.
+
 ## Qualification limits
 
-Managed profiles are limited to VLESS. The Xray REALITY interop check did not pass. Gozar rejects REALITY in managed mode. Local TLS/XHTTP checks do not qualify mobile clients, arbitrary transport combinations, production load, public networks or billing. A 72-hour isolated run must complete before a stability decision. Per-user byte quotas are statically split across the assigned nodes. Unused portions stay on their original nodes. Changes reach an offline node only on successful synchronization or lease expiry. IP limits and inbound-wide totals are not strict global concurrency or traffic controls. Avoid selling those guarantees.
+Managed profiles are limited to VLESS. The isolated reference test covers VLESS over raw TCP with REALITY and Xray 26.12.22. It checks generated profiles, round trips, short ID rejection, worker recovery and revocation. Vision and other client implementations are unqualified. Local TLS/XHTTP checks do not qualify mobile clients, arbitrary transport combinations, production load, public networks or billing. A 72-hour isolated run must complete before a stability decision. Per-user byte quotas are statically split across the assigned nodes. Unused portions stay on their original nodes. Changes reach an offline node only on successful synchronization or lease expiry. IP limits and inbound-wide totals are not strict global concurrency or traffic controls. Avoid selling those guarantees.
 
 ## Control plane
 
