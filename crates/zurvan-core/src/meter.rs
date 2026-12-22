@@ -19,6 +19,8 @@ pub struct Grant {
 
 #[derive(Deserialize)]
 pub struct Policy {
+    pub previous_lease: uuid::Uuid,
+    pub lease_id: uuid::Uuid,
     pub config_toml: String,
     pub ledger: uuid::Uuid,
     pub until: u64,
@@ -74,6 +76,7 @@ impl Meter {
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+            INSERT OR IGNORE INTO identity VALUES(2,'00000000-0000-0000-0000-000000000000');
             CREATE TABLE IF NOT EXISTS usage(account TEXT, epoch TEXT, tag TEXT,
               up INTEGER NOT NULL DEFAULT 0, down INTEGER NOT NULL DEFAULT 0,
               pending INTEGER NOT NULL DEFAULT 0 CHECK(pending>=0),
@@ -98,8 +101,26 @@ impl Meter {
         }))
     }
 
+    fn applied_lease(db: &Connection) -> Result<uuid::Uuid> {
+        let id: String = db
+            .query_row("SELECT value FROM identity WHERE id=2", [], |row| {
+                row.get(0)
+            })
+            .map_err(failed)?;
+        id.parse().map_err(failed)
+    }
+
     pub fn validate(&self, policy: &Policy) -> Result<()> {
         let t = now()?;
+        let applied = Self::applied_lease(&*self.db.lock().map_err(failed)?)?;
+        if policy.previous_lease != applied
+            || policy.lease_id.is_nil()
+            || policy.lease_id == applied
+        {
+            return Err(failed(
+                "policy history mismatch, reconcile controller and ledger",
+            ));
+        }
         if policy.ledger != self.ledger
             || policy.until <= t
             || policy.until > t + 120
@@ -116,6 +137,21 @@ impl Meter {
     pub fn install(&self, policy: Policy) -> Result<()> {
         self.validate(&policy)?;
         let deadline = Instant::now() + Duration::from_secs(policy.until.saturating_sub(now()?));
+        let updated = self
+            .db
+            .lock()
+            .map_err(failed)?
+            .execute(
+                "UPDATE identity SET value=?1 WHERE id=2 AND value=?2",
+                params![
+                    policy.lease_id.to_string(),
+                    policy.previous_lease.to_string()
+                ],
+            )
+            .map_err(failed)?;
+        if updated != 1 {
+            return Err(failed("policy changed during installation"));
+        }
         *self.lease.write().map_err(failed)? = Some(Lease {
             deadline,
             until: policy.until,
@@ -164,6 +200,7 @@ impl Meter {
         };
         Ok(serde_json::json!({
             "runtime_id":self.ledger, "durable":true,
+            "applied_lease": Self::applied_lease(&db)?,
             "users":collect("SELECT account||'/'||epoch,sum(up),sum(down),sum(pending) FROM usage GROUP BY account,epoch")?,
             "inbounds":collect("SELECT tag,sum(up),sum(down),sum(pending) FROM usage GROUP BY tag")?
         }))
@@ -316,6 +353,33 @@ impl std::fmt::Debug for Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_replayed_grant_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger");
+        let open = || Meter::open(Connection::open(&path).unwrap()).unwrap();
+        let meter = open();
+        let ledger = meter.ledger;
+        let policy = |previous_lease, lease_id| Policy {
+            ledger,
+            lease_id,
+            previous_lease,
+            until: now().unwrap() + 30,
+            grants: BTreeMap::new(),
+            config_toml: String::new(),
+        };
+        let first = uuid::Uuid::new_v4();
+        let next = uuid::Uuid::new_v4();
+        meter.install(policy(uuid::Uuid::nil(), first)).unwrap();
+        meter.install(policy(first, next)).unwrap();
+        drop(meter);
+        let reopened = open();
+        assert!(reopened.install(policy(first, next)).is_err());
+        assert!(reopened.install(policy(uuid::Uuid::nil(), first)).is_err());
+        assert!(reopened.install(policy(next, next)).is_err());
+        assert!(reopened.install(policy(next, uuid::Uuid::new_v4())).is_ok());
+    }
+
     #[tokio::test]
     async fn concurrent_reservations_cannot_exceed_budget() {
         let meter = Meter::open(Connection::open_in_memory().unwrap()).unwrap();
@@ -337,6 +401,8 @@ mod tests {
         };
         assert!(permit.check().is_err());
         let policy = Policy {
+            lease_id: uuid::Uuid::new_v4(),
+            previous_lease: uuid::Uuid::nil(),
             config_toml: String::new(),
             ledger: meter.ledger,
             until: now().unwrap() + 15,

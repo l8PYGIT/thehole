@@ -1,11 +1,11 @@
-## Paired release v0.2.0-rc.3
+## Paired release v0.2.0
 
-This candidate targets Linux x86_64 with glibc 2.39 or newer. Use the same version of [Gozar](https://github.com/l8PYGIT/gozar/releases/tag/v0.2.0-rc.3), its agent and [thehole](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0-rc.3). Download each archive and SHA256SUMS to a separate directory. Verify the archive before extraction. Checksums detect corruption and are unsigned.
+This build targets Linux x86_64 with glibc 2.39 or newer. Use the same version of [Gozar](https://github.com/l8PYGIT/gozar/releases/tag/v0.2.0), its agent and [thehole](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0). Download each archive and SHA256SUMS to a separate directory. Verify the archive before extraction. Checksums detect corruption and are unsigned.
 
 ```bash
 sha256sum --strict -c SHA256SUMS
-tar -xzf thehole-v0.2.0-rc.3-linux-x86_64.tar.gz
-bash thehole-v0.2.0-rc.3-linux-x86_64/install.sh
+tar -xzf thehole-v0.2.0-linux-x86_64.tar.gz
+bash thehole-v0.2.0-linux-x86_64/install.sh
 ```
 
 The installer verifies the extracted files and switches the per-product `current` symlink under `$HOME/.local/opt` or `$PREFIX`. It never starts a service. Archive names use the fork brands. Installed binaries also have legacy aliases. Build from the tagged source on older systems.
@@ -32,9 +32,15 @@ Configure a valid TLS destination, DNS server names, an X25519 private key and o
 
 An agent now confirms the latest lease after the core accepts it and any changed configuration is persisted. An old agent cannot confirm these leases. The controller only advertises managed grants with an active confirmation and matching inbound settings. Confirmations are in memory. Subscriptions may be empty after a controller restart until renewal. If a node disconnects, a previous confirmation may remain visible until its expiration. A successful provisioning request alone does not establish edge availability.
 
+## Policy history
+
+Migration 0012 and the core ledger track policy succession per node. A controller offers a fresh lease based on the last applied identifier reported by the core. The core durably records the new identifier before installing grants. A lost response can be reconciled on the next snapshot. Replayed policies and divergent copies fail closed. Use a single controller writer and one agent per ledger. Upgrade all components together. Before first activation, back up each ledger and the database together. An older core cannot report the required policy identifier.
+
+If the history diverges, isolate the node and restore a matched pair from a known good backup. Preserve all copies for reconciliation. Rolling back both stores together cannot detect a missing event by itself. Reconcile revocations and usage against independent records before resuming service.
+
 ## Recovery check
 
-Run the paired test with `GOZAR_RECOVERY=1` on an isolated Linux system with IPv6 loopback. This exercises the IPv6 share link, IPv4 and IPv6 destinations, subscription token rotation, refusal to merge an old partial export, and a cold SQLite backup restored in a fresh directory. It verifies the last captured deletion, recorded usage, ledger identity and replay of the original order. A restore from before a deletion still requires reconciliation against an independent record before access resumes.
+Run the paired test with `GOZAR_RECOVERY=1` on an isolated Linux system with IPv6 loopback. This exercises the IPv6 share link, IPv4 and IPv6 destinations, subscription token rotation, refusal to merge an old partial export, and a cold SQLite backup restored in a fresh directory. It verifies the last captured deletion, recorded usage, ledger identity and replay of the original order. The test also restores the controller to before deletion with a current ledger and verifies that no grants resume. Use GOZAR_ISOLATION=1 separately to test reseller ownership, capacity races, malformed credentials and concurrent updates during revocation.
 
 ## Qualification limits
 
