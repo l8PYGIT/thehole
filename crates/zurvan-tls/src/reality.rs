@@ -159,7 +159,7 @@ impl std::fmt::Debug for RealityAcceptOutcome {
 #[derive(Debug)]
 pub struct RealityServer {
     #[cfg(target_os = "linux")]
-    worker: Option<std::sync::Mutex<crate::worker::Worker>>,
+    worker: Option<tokio::sync::Mutex<crate::worker::Worker>>,
     config: RealityServerConfig,
     keypair: X25519Keypair,
     replay_filter: ReplayFilter,

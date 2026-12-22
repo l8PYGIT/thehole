@@ -1,11 +1,11 @@
-## Paired release v0.2.0-rc.2
+## Paired release v0.2.0-rc.3
 
-This candidate targets Linux x86_64 with glibc 2.39 or newer. Use the same version of [Gozar](https://github.com/l8PYGIT/gozar/releases/tag/v0.2.0-rc.2), its agent and [thehole](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0-rc.2). Download each archive and SHA256SUMS to a separate directory. Verify the archive before extraction. Checksums detect corruption and are unsigned.
+This candidate targets Linux x86_64 with glibc 2.39 or newer. Use the same version of [Gozar](https://github.com/l8PYGIT/gozar/releases/tag/v0.2.0-rc.3), its agent and [thehole](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0-rc.3). Download each archive and SHA256SUMS to a separate directory. Verify the archive before extraction. Checksums detect corruption and are unsigned.
 
 ```bash
 sha256sum --strict -c SHA256SUMS
-tar -xzf thehole-v0.2.0-rc.2-linux-x86_64.tar.gz
-bash thehole-v0.2.0-rc.2-linux-x86_64/install.sh
+tar -xzf thehole-v0.2.0-rc.3-linux-x86_64.tar.gz
+bash thehole-v0.2.0-rc.3-linux-x86_64/install.sh
 ```
 
 The installer verifies the extracted files and switches the per-product `current` symlink under `$HOME/.local/opt` or `$PREFIX`. It never starts a service. Archive names use the fork brands. Installed binaries also have legacy aliases. Build from the tagged source on older systems.
@@ -22,7 +22,7 @@ For a new edge start the core with a private bootstrap configuration containing 
 
 A core reserves quota in SQLite before forwarding and confirms the accepted bytes after writing. A crash or interrupted write can leave `unsettled` bytes. Those reservations reduce capacity and stay separate from confirmed usage. Reconcile them against independent evidence before making adjustments. A snapshot identifies the ledger by `runtime_id` and each account by UUID and quota epoch. Repeating a snapshot does not duplicate confirmed usage.
 
-Back up the controller database, vault key, configurations and node ledgers together using a consistent SQLite backup or a clean shutdown. Migration 0011 assigns existing users to the local node and records the existing usage baseline. Keep the old binaries and a pre-migration backup. Rollback requires restoring a compatible data set, reconciling intervening usage and waiting for outstanding grants to expire. Replacing a pinned ledger stops renewal. Never delete ledger pins to reset counters.
+The panel's encrypted configuration export omits the managed ledger, account assignments, operation history and revocations. Managed mode refuses to merge that export through the restore API. Back up the controller database, vault key, configurations and node ledgers together using a consistent SQLite backup or a clean shutdown. Migration 0011 assigns existing users to the local node and records the existing usage baseline. Keep the old binaries and a pre-migration backup. Rollback requires restoring a compatible data set, reconciling intervening usage and waiting for outstanding grants to expire. Replacing a pinned ledger stops renewal. Never delete ledger pins to reset counters.
 
 ## REALITY and node acknowledgements
 
@@ -31,6 +31,10 @@ Use the paired panel, agent and core. The Linux archive includes a required sibl
 Configure a valid TLS destination, DNS server names, an X25519 private key and one or more even-length hex short IDs of up to 16 digits. Gozar derives the public key for subscriptions. Keep node clocks synchronized. Do not copy private keys into client profiles.
 
 An agent now confirms the latest lease after the core accepts it and any changed configuration is persisted. An old agent cannot confirm these leases. The controller only advertises managed grants with an active confirmation and matching inbound settings. Confirmations are in memory. Subscriptions may be empty after a controller restart until renewal. If a node disconnects, a previous confirmation may remain visible until its expiration. A successful provisioning request alone does not establish edge availability.
+
+## Recovery check
+
+Run the paired test with `GOZAR_RECOVERY=1` on an isolated Linux system with IPv6 loopback. This exercises the IPv6 share link, IPv4 and IPv6 destinations, subscription token rotation, refusal to merge an old partial export, and a cold SQLite backup restored in a fresh directory. It verifies the last captured deletion, recorded usage, ledger identity and replay of the original order. A restore from before a deletion still requires reconciliation against an independent record before access resumes.
 
 ## Qualification limits
 

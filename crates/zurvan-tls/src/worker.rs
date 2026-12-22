@@ -4,8 +4,8 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use tokio::io::AsyncReadExt;
@@ -99,15 +99,21 @@ impl Worker {
         cancel: CancellationToken,
     ) -> Result<RealityAcceptOutcome> {
         let mut local = {
+            let mut active = tokio::select! {
+                () = cancel.cancelled() => return Err(ZurvanError::Cancelled),
+                active = worker.lock() => active,
+            };
+            if active.child.try_wait()?.is_some() {
+                let settings = cfg.clone();
+                let restart = tokio::task::spawn_blocking(move || Self::start(&settings));
+                *active = tokio::select! {
+                    () = cancel.cancelled() => return Err(ZurvanError::Cancelled),
+                    result = restart => result.map_err(io::Error::other)??,
+                };
+            }
             let tcp = stream
                 .as_tcp_stream()
                 .ok_or_else(|| ZurvanError::Protocol("REALITY requires raw TCP".into()))?;
-            let mut active = worker
-                .lock()
-                .map_err(|_| io::Error::other("REALITY worker unavailable"))?;
-            if active.child.try_wait()?.is_some() {
-                *active = Self::start(cfg)?;
-            }
             active.dispatch(tcp)?
         };
         drop(stream);
