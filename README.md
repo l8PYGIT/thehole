@@ -1,23 +1,33 @@
 # thehole
 
-Public fork of [Zurvan](https://github.com/Zurvan-Core/Zurvan) for [گذر](https://github.com/l8PYGIT/gozar), modified 2026-12-23 under AGPL-3.0. The CLI remains `zurvan` for script and service compatibility. Build this checkout from source. Upstream installation scripts and releases below install the upstream software.
+Public fork of [Zurvan](https://github.com/Zurvan-Core/Zurvan) for [گذر](https://github.com/l8PYGIT/gozar), modified 2026-12-23 under AGPL-3.0.
 
-```sh
+## Release candidate
+
+[Download v0.2.0-rc.1](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0-rc.1) for Linux x86_64. Read [setup, recovery and release limits](RELEASE.md) before testing. Use matching panel, agent and core versions. Set `THEHOLE_LEDGER` to enable managed quotas and time-limited permissions. Managed mode supports VLESS without REALITY. This candidate is pending endurance and field testing.
+
+## Build and verify
+
+```bash
+export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
 cargo build --locked --release -p zurvan-cli
-target/release/zurvan --help
+cargo test --locked -p zurvan-core -p zurvan-api -p zurvan-config -p zurvan-common -p zurvan-transport -p zurvan-tls --lib
+cargo test --locked -p zurvan-core --test runtime_parity_e2e live_user_hot_add_billing_and_removal_on_vless_inbound
+bash packaging/package-release.sh
 ```
 
-## Changes in this fork
+The [paired test](https://github.com/l8PYGIT/gozar/blob/v0.2.0-rc.1/tests/lifecycle.py) uses sibling checkouts, Python Requests, iproute2 and Linux user and network namespaces. Run in the Gozar checkout after building both projects. The test only uses loopback. Set `GOZAR_SOAK_SECONDS=259200` for endurance testing and optionally `GOZAR_SOAK_EDGE=1` for the agent path.
 
-- Session termination reaches the actual relay. Revoking a user also cancels their tracked sessions. VLESS roster changes on a running listener preserve sessions whose credentials and flow remain unchanged. An empty VLESS roster denies access.
-- `POST /api/v1/reconcile` applies a full managed TOML configuration. It replaces the dynamic overlay. Use `POST /api/v1/reload` to retain the legacy overlay behavior. Use a single configuration writer.
-- `GET /api/v1/stats/snapshot` returns the process UUID in `runtime_id` and cumulative `users` and `inbounds` counters in bytes. TCP relays publish progress every two seconds and flush on normal exit and cancellation. The legacy reset endpoints use offsets. Totals live in memory and uncollected bytes can be lost when a process exits.
-- XHTTP stream-up keeps its HTTP/2 response open while the request body is flowing. The transport tests include a 256 KiB upload across multiple flow-control windows.
-
-Keep management listeners private. Pair the core with the matching controller and agent. This source snapshot has no fork-specific binary release. Changes to a listener's bind or transport settings can still interrupt sessions.
+```bash
+unshare --user --map-root-user --net bash -c 'ip link set lo up && python3 -u tests/lifecycle.py target/release ../thehole/target/release/zurvan'
+```
 
 ## Upstream documentation
 
+The following archive describes the original project. Its installation commands, version badges, protocol support and download links apply to upstream.
+
+<details>
+<summary>Original project README</summary>
 
 <p align="center">
   <img src="logo/png/3d/color/transparent/zurvan-mark-512.png" width="168" alt="Zurvan logo">
@@ -226,3 +236,5 @@ Zurvan is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)
 ## Credits
 
 - Built and maintained by [ZethRise](https://github.com/ZethRise).
+
+</details>

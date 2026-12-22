@@ -1,0 +1,360 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, params};
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+use zurvan_common::{BoxedStream, Result, SessionMeta, TrafficCounters, ZurvanError};
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Grant {
+    pub account: uuid::Uuid,
+    pub epoch: uuid::Uuid,
+    pub limit: Option<i64>,
+    pub expires: Option<u64>,
+    pub inbounds: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Policy {
+    pub config_toml: String,
+    pub ledger: uuid::Uuid,
+    pub until: u64,
+    pub grants: BTreeMap<String, Grant>,
+}
+
+struct Lease {
+    deadline: Instant,
+    until: u64,
+    grants: BTreeMap<String, Grant>,
+}
+
+pub struct Meter {
+    db: Mutex<Connection>,
+    ledger: uuid::Uuid,
+    lease: RwLock<Option<Lease>>,
+    pub update: tokio::sync::Mutex<Option<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Permit {
+    meter: Arc<Meter>,
+    user: String,
+    tag: String,
+    account: uuid::Uuid,
+    epoch: uuid::Uuid,
+}
+
+fn failed(e: impl std::fmt::Display) -> ZurvanError {
+    ZurvanError::Other(format!("meter: {e}"))
+}
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(failed)?
+        .as_secs())
+}
+
+impl Meter {
+    pub fn from_env() -> Result<Option<Arc<Self>>> {
+        std::env::var_os("THEHOLE_LEDGER")
+            .map(|path| {
+                if path.is_empty() || path == ":memory:" {
+                    return Err(failed("persistent file required"));
+                }
+                Self::open(Connection::open(path).map_err(failed)?)
+            })
+            .transpose()
+    }
+
+    fn open(db: Connection) -> Result<Arc<Self>> {
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS usage(account TEXT, epoch TEXT, tag TEXT,
+              up INTEGER NOT NULL DEFAULT 0, down INTEGER NOT NULL DEFAULT 0,
+              pending INTEGER NOT NULL DEFAULT 0 CHECK(pending>=0),
+              PRIMARY KEY(account,epoch,tag)) WITHOUT ROWID;",
+        )
+        .map_err(failed)?;
+        db.execute(
+            "INSERT OR IGNORE INTO identity VALUES(1,?)",
+            [uuid::Uuid::new_v4().to_string()],
+        )
+        .map_err(failed)?;
+        let id: String = db
+            .query_row("SELECT value FROM identity WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .map_err(failed)?;
+        Ok(Arc::new(Self {
+            db: Mutex::new(db),
+            ledger: id.parse().map_err(failed)?,
+            lease: RwLock::new(None),
+            update: tokio::sync::Mutex::new(None),
+        }))
+    }
+
+    pub fn validate(&self, policy: &Policy) -> Result<()> {
+        let t = now()?;
+        if policy.ledger != self.ledger
+            || policy.until <= t
+            || policy.until > t + 120
+            || policy
+                .grants
+                .values()
+                .any(|g| g.limit.is_some_and(|n| n < 0))
+        {
+            return Err(failed("wrong ledger, invalid grant or expired policy"));
+        }
+        Ok(())
+    }
+
+    pub fn install(&self, policy: Policy) -> Result<()> {
+        self.validate(&policy)?;
+        let deadline = Instant::now() + Duration::from_secs(policy.until.saturating_sub(now()?));
+        *self.lease.write().map_err(failed)? = Some(Lease {
+            deadline,
+            until: policy.until,
+            grants: policy.grants,
+        });
+        Ok(())
+    }
+
+    fn grant(&self, name: &str, tag: &str) -> Result<Grant> {
+        let time = now()?;
+        let lease = self.lease.read().map_err(failed)?;
+        lease
+            .as_ref()
+            .filter(|l| Instant::now() < l.deadline && time < l.until)
+            .and_then(|l| l.grants.get(name))
+            .filter(|g| g.expires.is_none_or(|t| time < t) && g.inbounds.iter().any(|s| s == tag))
+            .cloned()
+            .ok_or(ZurvanError::Cancelled)
+    }
+
+    pub fn permit(self: &Arc<Self>, meta: &SessionMeta) -> Result<Permit> {
+        let user = meta.user_id.as_deref().ok_or(ZurvanError::Cancelled)?;
+        let g = self.grant(user, &meta.inbound_tag)?;
+        Ok(Permit {
+            meter: self.clone(),
+            user: user.into(),
+            tag: meta.inbound_tag.to_string(),
+            account: g.account,
+            epoch: g.epoch,
+        })
+    }
+
+    pub fn snapshot(&self) -> Result<serde_json::Value> {
+        let db = self.db.lock().map_err(failed)?;
+        let collect = |select: &str| -> Result<Vec<serde_json::Value>> {
+            let mut query = db.prepare(select).map_err(failed)?;
+            let rows = query
+                .query_map([], |r| {
+                    Ok(serde_json::json!({
+                        "name":r.get::<_,String>(0)?, "bytes_up":r.get::<_,i64>(1)?,
+                        "bytes_down":r.get::<_,i64>(2)?, "unsettled":r.get::<_,i64>(3)?
+                    }))
+                })
+                .map_err(failed)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(failed)
+        };
+        Ok(serde_json::json!({
+            "runtime_id":self.ledger, "durable":true,
+            "users":collect("SELECT account||'/'||epoch,sum(up),sum(down),sum(pending) FROM usage GROUP BY account,epoch")?,
+            "inbounds":collect("SELECT tag,sum(up),sum(down),sum(pending) FROM usage GROUP BY tag")?
+        }))
+    }
+}
+
+impl Permit {
+    pub fn check(&self) -> Result<Grant> {
+        let g = self.meter.grant(&self.user, &self.tag)?;
+        if g.account != self.account || g.epoch != self.epoch {
+            return Err(ZurvanError::Cancelled);
+        }
+        Ok(g)
+    }
+
+    pub async fn reserve(&self, len: usize, whole: bool) -> Result<usize> {
+        let permit = self.clone();
+        let wanted = i64::try_from(len).map_err(failed)?;
+        tokio::task::spawn_blocking(move || {
+            let mut db = permit.meter.db.lock().map_err(failed)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
+            let grant = permit.check()?;
+            let key = permit.account.to_string();
+            let epoch = permit.epoch.to_string();
+            let n = if let Some(cap) = grant.limit {
+                let used: i64 = tx.query_row("SELECT coalesce(sum(up+down+pending),0) FROM usage WHERE account=?1 AND epoch=?2", params![key,epoch], |r|r.get(0)).map_err(failed)?;
+                wanted.min(cap.saturating_sub(used))
+            } else { wanted };
+            if n<=0 || (whole && n<wanted) { return Err(failed("quota exhausted")); }
+            tx.execute("INSERT INTO usage(account,epoch,tag,pending) VALUES(?,?,?,?)
+                ON CONFLICT(account,epoch,tag) DO UPDATE SET pending=pending+excluded.pending",
+                params![key,epoch,permit.tag,n]).map_err(failed)?;
+            tx.commit().map_err(failed)?;
+            usize::try_from(n).map_err(failed)
+        }).await.map_err(failed)?
+    }
+
+    pub async fn settle(&self, reserved: usize, written: usize, up: bool) -> Result<()> {
+        let permit = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = permit.meter.db.lock().map_err(failed)?;
+            let rows = db
+                .execute(
+                    "UPDATE usage SET pending=pending-?1, up=up+?2, down=down+?3
+                WHERE account=?4 AND epoch=?5 AND tag=?6",
+                    params![
+                        reserved,
+                        if up { written } else { 0 },
+                        if up { 0 } else { written },
+                        permit.account.to_string(),
+                        permit.epoch.to_string(),
+                        permit.tag
+                    ],
+                )
+                .map_err(failed)?;
+            if rows != 1 {
+                return Err(failed("lost reservation"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(failed)?
+    }
+
+    async fn transfer(
+        &self,
+        mut reader: impl AsyncRead + Unpin,
+        mut writer: impl AsyncWrite + Unpin,
+        counters: &TrafficCounters,
+        up: bool,
+    ) -> Result<()> {
+        let mut buf = vec![0_u8; 65536];
+        loop {
+            let count = reader.read(&mut buf).await?;
+            if count == 0 {
+                writer.shutdown().await?;
+                return Ok(());
+            }
+            let mut offset = 0;
+            while offset < count {
+                let n = self.reserve(count - offset, false).await?;
+                self.check()?;
+                let result = writer.write(&buf[offset..offset + n]).await;
+                let sent = result.as_ref().copied().unwrap_or_default();
+                self.settle(n, sent, up).await?;
+                if result? == 0 {
+                    return Err(failed("write zero"));
+                }
+                if up {
+                    counters.record_up(sent as u64);
+                } else {
+                    counters.record_down(sent as u64);
+                }
+                offset += sent;
+            }
+            writer.flush().await?;
+        }
+    }
+
+    pub async fn relay(
+        &self,
+        inbound: BoxedStream,
+        outbound: BoxedStream,
+        counters: Arc<TrafficCounters>,
+        cancel: CancellationToken,
+        idle: Duration,
+    ) -> Result<()> {
+        let (ir, iw) = tokio::io::split(inbound);
+        let (or, ow) = tokio::io::split(outbound);
+        let mut last = (0, 0);
+        let mut active = Instant::now();
+        let watchdog = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                self.check()?;
+                let s = counters.snapshot();
+                if (s.bytes_up, s.bytes_down) != last {
+                    active = Instant::now();
+                    last = (s.bytes_up, s.bytes_down);
+                }
+                if active.elapsed() >= idle {
+                    return Err(ZurvanError::Cancelled);
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled()=>Ok(()),
+            r = watchdog => r,
+            result = async {tokio::try_join!(self.transfer(ir,ow,&counters,true),self.transfer(or,iw,&counters,false))} => result.map(|_|()),
+        }
+    }
+}
+
+impl std::fmt::Debug for Meter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Meter")
+            .field("ledger", &self.ledger)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for Policy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Policy")
+            .field("until", &self.until)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn concurrent_reservations_cannot_exceed_budget() {
+        let meter = Meter::open(Connection::open_in_memory().unwrap()).unwrap();
+        let account = uuid::Uuid::new_v4();
+        let epoch = uuid::Uuid::new_v4();
+        let grant = Grant {
+            account,
+            epoch,
+            limit: Some(1024),
+            expires: None,
+            inbounds: vec!["test".into()],
+        };
+        let permit = Permit {
+            meter: meter.clone(),
+            user: "tester".into(),
+            tag: "test".into(),
+            account,
+            epoch,
+        };
+        assert!(permit.check().is_err());
+        let policy = Policy {
+            config_toml: String::new(),
+            ledger: meter.ledger,
+            until: now().unwrap() + 15,
+            grants: BTreeMap::from([("tester".into(), grant)]),
+        };
+        meter.install(policy).unwrap();
+        let mut jobs = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let client = permit.clone();
+            jobs.spawn(async move { client.reserve(99, false).await.unwrap_or_default() });
+        }
+        let mut reserved = 0;
+        while let Some(n) = jobs.join_next().await {
+            reserved += n.unwrap();
+        }
+        assert_eq!(reserved, 1024);
+        permit.settle(1024, 1000, true).await.unwrap();
+        assert_eq!(permit.reserve(64, false).await.unwrap(), 24);
+        assert!(permit.reserve(1, true).await.is_err());
+    }
+}

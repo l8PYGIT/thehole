@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json.workspace = true
 zurvan-common.workspace = true
 zurvan-config.workspace = true

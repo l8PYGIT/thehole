@@ -243,6 +243,9 @@ impl ControlPlane {
 
     pub fn traffic_snapshot(&self) -> Option<serde_json::Value> {
         let engine = self.engine.as_ref()?;
+        if let Some(meter) = &engine.meter {
+            return meter.snapshot().ok();
+        }
         let stats = |rows: Vec<(String, u64, u64)>| {
             rows.into_iter()
                 .map(|(name, bytes_up, bytes_down)| TrafficStat { name, bytes_up, bytes_down })
@@ -432,6 +435,26 @@ impl ControlPlane {
         sample.up_rate = up_rate;
         sample.down_rate = down_rate;
         (up_rate, down_rate)
+    }
+
+    pub async fn managed(&self, policy: zurvan_core::meter::Policy) -> Result<()> {
+        let engine = self.engine.as_ref().ok_or(ZurvanError::Cancelled)?;
+        let meter = engine
+            .meter
+            .as_ref()
+            .ok_or_else(|| ZurvanError::Other("THEHOLE_LEDGER required".into()))?;
+        let mut current = meter.update.lock().await;
+        meter.validate(&policy)?;
+        if current.as_deref() != Some(&policy.config_toml) {
+            let config = zurvan_config::load_from_str(
+                &policy.config_toml,
+                Some(zurvan_config::ConfigFormat::Toml),
+            )
+            .map_err(|e| ZurvanError::Other(e.to_string()))?;
+            self.apply_config(config, true).await?;
+            *current = Some(policy.config_toml.clone());
+        }
+        meter.install(policy)
     }
 
     pub async fn trigger_reload(&self, config: Config) -> Result<()> {

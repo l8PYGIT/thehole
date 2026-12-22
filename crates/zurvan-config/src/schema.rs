@@ -1221,6 +1221,8 @@ pub struct RuleSetConfig {
 #[serde(deny_unknown_fields)]
 pub struct ApiConfig {
     #[serde(default)]
+    pub require_ledger: bool,
+    #[serde(default)]
     pub grpc_listen: Option<String>,
     #[serde(default)]
     pub rest_listen: Option<String>,

@@ -1,5 +1,6 @@
 pub mod balancer;
 pub mod lifecycle;
+pub mod meter;
 pub mod observatory;
 pub mod outbound;
 pub mod ping;

@@ -151,6 +151,7 @@ pub enum SignalEvent {
 }
 
 struct LiveSessionHandler {
+    meter: Option<Arc<crate::meter::Meter>>,
     snapshot: Arc<ArcSwap<CoreSnapshot>>,
     tracker: Arc<ConnectionTracker>,
     user_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
@@ -205,7 +206,11 @@ impl SessionHandler for LiveSessionHandler {
         Box::pin(async move {
             let snap = self.snapshot.load_full();
 
-            if meta.destination.port == 53 && (snap.dns_engine.is_some() || snap.fakeip.is_some()) {
+            let permit = self.meter.as_ref().map(|m| m.permit(&meta)).transpose()?;
+            if permit.is_none()
+                && meta.destination.port == 53
+                && (snap.dns_engine.is_some() || snap.fakeip.is_some())
+            {
                 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
                 let mut len_buf = [0_u8; 2];
                 loop {
@@ -352,6 +357,17 @@ impl SessionHandler for LiveSessionHandler {
             };
 
             let counters = guard.counters();
+            if let Some(permit) = permit {
+                return permit
+                    .relay(
+                        inbound_stream,
+                        outbound_stream,
+                        counters,
+                        cancel,
+                        snap.relay_config.idle_timeout,
+                    )
+                    .await;
+            }
             let fast_path = zurvan_net::LinuxSpliceFastPath::default();
             let relay = copy_bidirectional_with_hook(
                 &mut inbound_stream,
@@ -412,7 +428,11 @@ impl SessionHandler for LiveSessionHandler {
         Box::pin(async move {
             let snap = self.snapshot.load_full();
 
-            if meta.destination.port == 53 && (snap.dns_engine.is_some() || snap.fakeip.is_some()) {
+            let permit = self.meter.as_ref().map(|m| m.permit(&meta)).transpose()?;
+            if permit.is_none()
+                && meta.destination.port == 53
+                && (snap.dns_engine.is_some() || snap.fakeip.is_some())
+            {
                 let mut dns_buf = vec![0_u8; 4096];
                 loop {
                     tokio::select! {
@@ -548,6 +568,9 @@ impl SessionHandler for LiveSessionHandler {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_millis(250)), if permit.is_some() => {
+                        if let Some(p) = &permit { p.check()?; }
+                    }
                     res = client_pkt.recv_from(&mut up_buf) => {
                         let (n, target) = match res {
                             Ok(pair) => pair,
@@ -560,7 +583,15 @@ impl SessionHandler for LiveSessionHandler {
                                 return Err(err);
                             }
                         };
-                        if let Err(err) = outbound_pkt.send_to(&up_buf[..n], &target).await {
+                        if let Some(p) = &permit {
+                            p.reserve(n, true).await?;
+                            p.check()?;
+                        }
+                        let sent = outbound_pkt.send_to(&up_buf[..n], &target).await;
+                        if let Some(p) = &permit {
+                            p.settle(n, if sent.is_ok() { n } else { 0 }, true).await?;
+                        }
+                        if let Err(err) = sent {
                             warn!(
                                 "udp:{} packet send error to {} [{} -> {}]: {}",
                                 meta.destination, target, meta.inbound_tag, decision.outbound, err
@@ -586,7 +617,15 @@ impl SessionHandler for LiveSessionHandler {
                                 return Err(err);
                             }
                         };
-                        if let Err(err) = client_pkt.send_to(&down_buf[..n], &src).await {
+                        if let Some(p) = &permit {
+                            p.reserve(n, true).await?;
+                            p.check()?;
+                        }
+                        let sent = client_pkt.send_to(&down_buf[..n], &src).await;
+                        if let Some(p) = &permit {
+                            p.settle(n, if sent.is_ok() { n } else { 0 }, false).await?;
+                        }
+                        if let Err(err) = sent {
                             warn!(
                                 "udp:{} client send error from {} [{} -> {}]: {}",
                                 meta.destination, src, meta.inbound_tag, decision.outbound, err
@@ -618,6 +657,7 @@ enum LiveInboundUsers {
 }
 
 pub struct ZurvanEngine {
+    pub meter: Option<Arc<crate::meter::Meter>>,
     snapshot: Arc<ArcSwap<CoreSnapshot>>,
     generation: GenerationCounter,
     root_cancel: RootCancellation,
@@ -652,6 +692,34 @@ impl ZurvanEngine {
         bind_sockets: bool,
     ) -> Result<Self> {
         validate_config(&config).map_err(|e| ZurvanError::Other(e.to_string()))?;
+        let meter = if bind_sockets {
+            crate::meter::Meter::from_env()?
+        } else {
+            None
+        };
+        if bind_sockets
+            && meter.is_none()
+            && config.api.as_ref().is_some_and(|api| api.require_ledger)
+        {
+            return Err(ZurvanError::Other(
+                "managed configuration requires THEHOLE_LEDGER".into(),
+            ));
+        }
+        if meter.is_some()
+            && !config.api.as_ref().is_some_and(|api| {
+                api.secret
+                    .as_ref()
+                    .is_some_and(|s| s.expose().trim().len() >= 32)
+                    && api
+                        .rest_listen
+                        .as_deref()
+                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                        .is_some_and(|addr| addr.ip().is_loopback())
+                    && api.grpc_listen.is_none()
+            })
+        {
+            return Err(ZurvanError::Other("managed mode requires a loopback REST API with a private 32-byte secret and no gRPC listener".into()));
+        }
         let generation = GenerationCounter::default();
         let gen_id = generation.next();
         let router = Arc::new(build_router_from_config(&config)?);
@@ -720,6 +788,7 @@ impl ZurvanEngine {
         let mut active_map = BTreeMap::new();
         if bind_sockets {
             let handler: Arc<dyn SessionHandler> = Arc::new(LiveSessionHandler {
+                meter: meter.clone(),
                 snapshot: Arc::clone(&snap),
                 tracker: Arc::clone(&tracker),
                 user_stats: Arc::clone(&user_stats),
@@ -753,6 +822,7 @@ impl ZurvanEngine {
         }
 
         Ok(Self {
+            meter,
             snapshot: snap,
             generation,
             root_cancel,
@@ -1034,6 +1104,7 @@ impl ZurvanEngine {
         let mut restarted_bound: Vec<(ListenerSpec, ActiveListener)> = Vec::new();
         if self.bind_sockets {
             let handler: Arc<dyn SessionHandler> = Arc::new(LiveSessionHandler {
+                meter: self.meter.clone(),
                 snapshot: Arc::clone(&self.snapshot),
                 tracker: Arc::clone(&self.tracker),
                 user_stats: Arc::clone(&self.user_stats),
