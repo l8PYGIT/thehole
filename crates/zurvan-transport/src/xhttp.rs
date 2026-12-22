@@ -1481,21 +1481,28 @@ fn spawn_xhttp_post_handler(
             }
         });
     } else {
-        if let Ok(r) = http::Response::builder()
-            .status(http::StatusCode::OK)
-            .body(())
-        {
-            let _ = up_respond.send_response(r, true);
-        }
+        let Ok(headers) = http::Response::builder().status(http::StatusCode::OK).body(()) else {
+            return;
+        };
+        let Ok(mut response) = up_respond.send_response(headers, false) else {
+            return;
+        };
         tokio::spawn(async move {
             let mut seq_local: u64 = 0;
-            while let Some(Ok(chunk)) = body.data().await {
-                let _ = body.flow_control().release_capacity(chunk.len());
-                if target_sess.push_sequenced(seq_local, chunk).await.is_err() {
-                    break;
+            while let Some(chunk) = body.data().await {
+                let Ok(chunk) = chunk else { return };
+                let len = chunk.len();
+                if len == 0 {
+                    continue;
+                }
+                if target_sess.push_sequenced(seq_local, chunk).await.is_err()
+                    || body.flow_control().release_capacity(len).is_err()
+                {
+                    return;
                 }
                 seq_local += 1;
             }
+            let _ = response.send_data(Bytes::new(), true);
         });
     }
 }

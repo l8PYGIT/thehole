@@ -1,4 +1,23 @@
-# Zurvan
+# thehole
+
+Public fork of [Zurvan](https://github.com/Zurvan-Core/Zurvan) for [گذر](https://github.com/l8PYGIT/gozar), modified 2026-12-23 under AGPL-3.0. The CLI remains `zurvan` for script and service compatibility. Build this checkout from source. Upstream installation scripts and releases below install the upstream software.
+
+```sh
+cargo build --locked --release -p zurvan-cli
+target/release/zurvan --help
+```
+
+## Changes in this fork
+
+- Session termination reaches the actual relay. Revoking a user also cancels their tracked sessions. VLESS roster changes on a running listener preserve sessions whose credentials and flow remain unchanged. An empty VLESS roster denies access.
+- `POST /api/v1/reconcile` applies a full managed TOML configuration. It replaces the dynamic overlay. Use `POST /api/v1/reload` to retain the legacy overlay behavior. Use a single configuration writer.
+- `GET /api/v1/stats/snapshot` returns the process UUID in `runtime_id` and cumulative `users` and `inbounds` counters in bytes. TCP relays publish progress every two seconds and flush on normal exit and cancellation. The legacy reset endpoints use offsets. Totals live in memory and uncollected bytes can be lost when a process exits.
+- XHTTP stream-up keeps its HTTP/2 response open while the request body is flowing. The transport tests include a 256 KiB upload across multiple flow-control windows.
+
+Keep management listeners private. Pair the core with the matching controller and agent. This source snapshot has no fork-specific binary release. Changes to a listener's bind or transport settings can still interrupt sessions.
+
+## Upstream documentation
+
 
 <p align="center">
   <img src="logo/png/3d/color/transparent/zurvan-mark-512.png" width="168" alt="Zurvan logo">

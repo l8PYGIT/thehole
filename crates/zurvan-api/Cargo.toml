@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+uuid.workspace = true
 zurvan-common.workspace = true
 zurvan-config.workspace = true
 zurvan-core.workspace = true

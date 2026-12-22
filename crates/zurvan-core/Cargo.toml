@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+serde_json.workspace = true
 zurvan-common.workspace = true
 zurvan-config.workspace = true
 zurvan-crypto.workspace = true
@@ -43,5 +44,4 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 rand.workspace = true
 russh.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true

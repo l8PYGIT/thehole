@@ -88,12 +88,13 @@ impl Default for TrafficSample {
 }
 
 pub struct ControlPlane {
+    runtime_id: uuid::Uuid,
     started_at: Instant,
     auth_token: RwLock<Option<String>>,
     engine: Option<Arc<ZurvanEngine>>,
     tracker: Arc<ConnectionTracker>,
     metrics: Arc<MetricsRegistry>,
-    users: DashMap<String, DynamicUser>,
+    users: DashMap<(String, String), DynamicUser>,
     user_stats: DashMap<String, AtomicPair>,
     user_stat_offsets: DashMap<String, AtomicPair>,
     inbound_stats: DashMap<String, AtomicPair>,
@@ -121,6 +122,7 @@ impl ControlPlane {
     ) -> Arc<Self> {
         let snap = tracker.snapshot();
         Arc::new(Self {
+            runtime_id: uuid::Uuid::new_v4(),
             started_at: Instant::now(),
             auth_token: RwLock::new(auth_token),
             engine,
@@ -201,7 +203,7 @@ impl ControlPlane {
             engine.add_live_user(&user.inbound_tag, &user.id, &user.credential)?;
         }
         let id = user.id.clone();
-        self.users.insert(id.clone(), user);
+        self.users.insert((id.clone(), user.inbound_tag.clone()), user);
         self.user_stats.entry(id).or_default();
         Ok(())
     }
@@ -211,7 +213,11 @@ impl ControlPlane {
             .engine
             .as_ref()
             .is_some_and(|engine| engine.remove_live_user(id));
-        let local_removed = self.users.remove(id).is_some();
+        let mut local_removed = false;
+        self.users.retain(|(name, _), _| {
+            local_removed |= name == id;
+            name != id
+        });
         self.user_stats.remove(id);
         self.user_stat_offsets.remove(id);
         local_removed || live_removed
@@ -235,15 +241,22 @@ impl ControlPlane {
             .add(bytes_up, bytes_down);
     }
 
+    pub fn traffic_snapshot(&self) -> Option<serde_json::Value> {
+        let engine = self.engine.as_ref()?;
+        let stats = |rows: Vec<(String, u64, u64)>| {
+            rows.into_iter()
+                .map(|(name, bytes_up, bytes_down)| TrafficStat { name, bytes_up, bytes_down })
+                .collect::<Vec<_>>()
+        };
+        Some(serde_json::json!({
+            "runtime_id": self.runtime_id,
+            "users": stats(engine.query_user_stats(false)),
+            "inbounds": stats(engine.query_inbound_stats(false)),
+        }))
+    }
+
     pub fn query_user_stats(&self, reset: bool) -> Vec<TrafficStat> {
-        Self::query_stats_internal(
-            &self.user_stats,
-            &self.user_stat_offsets,
-            self.engine.as_ref().map(|e| e.query_user_stats(reset)),
-            reset,
-            true,
-            |_| true,
-        )
+        self.query_user_stats_matching(reset, |_| true)
     }
 
     pub fn query_user_stats_matching<F>(&self, reset: bool, predicate: F) -> Vec<TrafficStat>
@@ -261,14 +274,7 @@ impl ControlPlane {
     }
 
     pub fn query_inbound_stats(&self, reset: bool) -> Vec<TrafficStat> {
-        Self::query_stats_internal(
-            &self.inbound_stats,
-            &self.inbound_stat_offsets,
-            self.engine.as_ref().map(|e| e.query_inbound_stats(reset)),
-            reset,
-            true,
-            |_| true,
-        )
+        self.query_inbound_stats_matching(reset, |_| true)
     }
 
     pub fn query_inbound_stats_matching<F>(&self, reset: bool, predicate: F) -> Vec<TrafficStat>
@@ -429,11 +435,18 @@ impl ControlPlane {
     }
 
     pub async fn trigger_reload(&self, config: Config) -> Result<()> {
+        self.apply_config(config, false).await
+    }
+
+    pub async fn apply_config(&self, config: Config, authoritative: bool) -> Result<()> {
         let engine = self
             .engine
             .as_ref()
             .ok_or_else(|| ZurvanError::Other("no engine attached to control plane".into()))?;
-        let diff = engine.reload(config).await?;
+        let diff = engine.reload_config(config, authoritative).await?;
+        if authoritative {
+            self.users.clear();
+        }
         self.sync_selectors_from_list(engine.selectors());
         let generation = engine.snapshot().generation;
         info!(

@@ -223,7 +223,7 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
         while let Ok((mut s, _)) = echo_listener.accept().await {
             tokio::spawn(async move {
                 let mut buf = [0_u8; 64];
-                if let Ok(n) = s.read(&mut buf).await
+                while let Ok(n) = s.read(&mut buf).await
                     && n > 0
                 {
                     let _ = s.write_all(&buf[..n]).await;
@@ -276,7 +276,7 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
     cfg.route.final_outbound = Some("direct".to_owned());
 
     let tracker = ConnectionTracker::new(TrackerConfig::default());
-    let engine = Arc::new(ZurvanEngine::start(cfg, tracker, true).await.unwrap());
+    let engine = Arc::new(ZurvanEngine::start(cfg, Arc::clone(&tracker), true).await.unwrap());
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let uuid_str = "11111111-2222-3333-4444-555555555555";
@@ -308,7 +308,10 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
     let mut reply = [0_u8; 13];
     stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"hello-didvan!");
-    drop(stream);
+    let id = tracker.list_sessions()[0].meta.id;
+    assert!(tracker.kill_session(id));
+    assert!(tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+        .await.unwrap().is_err());
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     let stats = engine.query_user_stats(true);
@@ -316,7 +319,13 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
     assert!(alice.1 >= 13, "expected uplink >= 13, got {}", alice.1);
     assert!(alice.2 >= 13, "expected downlink >= 13, got {}", alice.2);
 
+    let mut second = ob.dial_tcp(&meta).await.unwrap();
+    second.write_all(b"hello-didvan!").await.unwrap();
+    second.flush().await.unwrap();
+    second.read_exact(&mut reply).await.unwrap();
     assert!(engine.remove_live_user("alice"));
+    assert!(tokio::time::timeout(Duration::from_secs(2), second.read_exact(&mut reply))
+        .await.unwrap().is_err());
     let mut blocked = ob.dial_tcp(&meta).await.unwrap();
     let _ = blocked.write_all(b"should-fail").await;
     let mut r = [0_u8; 4];

@@ -287,6 +287,23 @@ impl VlessUserTable {
         Ok(bytes)
     }
 
+    pub fn reconcile(&self, desired: Self) -> Vec<Arc<str>> {
+        let mut revoked = Vec::new();
+        self.users.retain(|uuid, current| {
+            let unchanged = desired.get(uuid).is_some_and(|next| {
+                next.name == current.name && next.flow == current.flow
+            });
+            if !unchanged {
+                revoked.push(Arc::clone(&current.name));
+            }
+            unchanged
+        });
+        for (uuid, user) in desired.users {
+            self.users.entry(uuid).or_insert(user);
+        }
+        revoked
+    }
+
     pub fn remove_by_name(&self, name: &str) -> bool {
         let before = self.users.len();
         self.users.retain(|_, v| v.name.as_ref() != name);

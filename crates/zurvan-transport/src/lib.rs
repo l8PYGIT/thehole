@@ -280,6 +280,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_up_keeps_response_open_across_http2_windows() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client, server) = tokio::io::duplex(16 * 1024);
+            let task = tokio::spawn(async move {
+                let mut stream = accept_xhttp_h2(server, "/test").await.unwrap();
+                let mut data = vec![0; 256 * 1024];
+                stream.read_exact(&mut data).await.unwrap();
+                assert!(data.iter().all(|&b| b == 42));
+            });
+            let (mut client, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(connection);
+            let get = http::Request::get("https://example.test/test/flow").body(()).unwrap();
+            let (download, _) = client.send_request(get, true).unwrap();
+            let _downstream = download.await.unwrap();
+            let post = http::Request::post("https://example.test/test/flow").body(()).unwrap();
+            let (response, mut body) = client.send_request(post, false).unwrap();
+            let response = response.await.unwrap();
+            assert!(!response.body().is_end_stream());
+            for _ in 0..32 {
+                body.reserve_capacity(8192);
+                while body.capacity() < 8192 {
+                    std::future::poll_fn(|cx| body.poll_capacity(cx)).await.unwrap().unwrap();
+                }
+                body.send_data(bytes::Bytes::from(vec![42; 8192]), false).unwrap();
+            }
+            task.await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn xhttp_packet_up_stream_up_and_xmux_roundtrip() {
         let pad = AdaptivePaddingProfile::default();
         for mode in [XhttpMode::PacketUp, XhttpMode::StreamUp, XhttpMode::StreamOne] {

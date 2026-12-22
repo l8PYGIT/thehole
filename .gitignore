@@ -4,7 +4,6 @@
 .DS_Store
 .idea/
 .vscode/
-Cargo.lock
 
 PLAN.md
 AGENTS.md

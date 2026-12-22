@@ -103,7 +103,6 @@ fn validate_inbound_settings(
 ) {
     match settings {
         InboundSettings::Vless { users, tls, .. } => {
-            validate_non_empty_users(prefix, "VLESS", users.len(), issues);
             for (u_idx, user) in users.iter().enumerate() {
                 validate_uuid(
                     &format!("{prefix}.users[{u_idx}].uuid"),

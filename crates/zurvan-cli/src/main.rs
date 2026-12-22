@@ -52,7 +52,7 @@ const VERSION_DISPLAY: &str = concat!(
     name = "Zurvan",
     bin_name = "zurvan",
     version = VERSION_DISPLAY,
-    about = "Zurvan — Next-generation high-performance Rust proxy core"
+    about = "thehole — Rust proxy core derived from Zurvan"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -801,7 +801,7 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                 }
                 _ => {
                     println!(
-                        "Zurvan {} listening on {}:{} [{}]",
+                        "thehole {} listening on {}:{} [{}]",
                         VERSION_DISPLAY,
                         ib.listen,
                         ib.listen_port,
@@ -841,7 +841,7 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                         .shutdown_for_exit(std::time::Duration::from_millis(250))
                         .await;
                     std::mem::forget(engine);
-                    println!("Zurvan stopped cleanly (remaining active sessions: {remaining}).");
+                    println!("thehole stopped cleanly (remaining active sessions: {remaining}).");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                     zurvan_net::fast_exit_process(0);
                 }

@@ -221,6 +221,28 @@ impl ConnectionTracker {
         }
     }
 
+    pub fn kill_revoked(&self, inbound: &str, users: &[Arc<str>]) {
+        if users.is_empty() {
+            return;
+        }
+        let names: std::collections::HashSet<&str> = users.iter().map(AsRef::as_ref).collect();
+        for entry in &self.sessions {
+            if entry.meta.inbound_tag.as_ref() == inbound
+                && entry.meta.user_id.as_deref().is_some_and(|u| names.contains(u))
+            {
+                entry.cancel.cancel();
+            }
+        }
+    }
+
+    pub fn kill_user(&self, user: &str) {
+        for entry in &self.sessions {
+            if entry.meta.user_id.as_deref() == Some(user) {
+                entry.cancel.cancel();
+            }
+        }
+    }
+
     pub fn kill_all(&self) {
         for entry in &self.sessions {
             entry.value().cancel.cancel();

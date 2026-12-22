@@ -153,7 +153,6 @@ pub enum SignalEvent {
 struct LiveSessionHandler {
     snapshot: Arc<ArcSwap<CoreSnapshot>>,
     tracker: Arc<ConnectionTracker>,
-    root_cancel: RootCancellation,
     user_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
     inbound_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
 }
@@ -335,6 +334,7 @@ impl SessionHandler for LiveSessionHandler {
             let conn_cancel =
                 zurvan_common::ConnectionCancellation::from_token(meta.id, cancel.child_token());
             let guard = self.tracker.try_register(meta.clone(), conn_cancel)?;
+            let cancel = guard.cancellation().token();
 
             let mut outbound_stream = tokio::select! {
                 biased;
@@ -351,18 +351,36 @@ impl SessionHandler for LiveSessionHandler {
                 },
             };
 
-            let relay_res = copy_bidirectional_with_hook(
+            let counters = guard.counters();
+            let fast_path = zurvan_net::LinuxSpliceFastPath::default();
+            let relay = copy_bidirectional_with_hook(
                 &mut inbound_stream,
                 &mut outbound_stream,
-                &guard.counters(),
+                &counters,
                 &cancel,
                 snap.relay_config,
-                &zurvan_net::LinuxSpliceFastPath::default(),
-            )
-            .await;
-
-            let stats_snap = guard.counters().snapshot();
-            self.record_traffic(&meta, stats_snap.bytes_up, stats_snap.bytes_down);
+                &fast_path,
+            );
+            tokio::pin!(relay);
+            let mut last = (0, 0);
+            let mut flush = || {
+                let current = counters.snapshot();
+                self.record_traffic(
+                    &meta,
+                    current.bytes_up.saturating_sub(last.0),
+                    current.bytes_down.saturating_sub(last.1),
+                );
+                last = (current.bytes_up, current.bytes_down);
+            };
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let relay_res = loop {
+                tokio::select! {
+                    result = &mut relay => break result,
+                    _ = tick.tick() => flush(),
+                }
+            };
+            flush();
 
             match relay_res {
                 Ok(_)
@@ -486,9 +504,10 @@ impl SessionHandler for LiveSessionHandler {
             let outbound = snap.outbounds.get(&decision.outbound).ok_or_else(|| {
                 ZurvanError::Other(format!("outbound '{}' not found", decision.outbound))
             })?;
-            let svc = self.root_cancel.child_service(meta.inbound_tag.as_ref());
-            let conn_cancel = svc.child_connection(meta.id);
-            let _guard = self.tracker.try_register(meta.clone(), conn_cancel)?;
+            let conn_cancel =
+                zurvan_common::ConnectionCancellation::from_token(meta.id, cancel.child_token());
+            let guard = self.tracker.try_register(meta.clone(), conn_cancel)?;
+            let cancel = guard.cancellation().token();
             let breaker = snap.outbounds.breaker(&decision.outbound);
             let dial_start = Instant::now();
             if let Some(b) = &breaker
@@ -499,7 +518,12 @@ impl SessionHandler for LiveSessionHandler {
                     decision.outbound
                 )));
             }
-            let outbound_pkt = match outbound.dial_udp(&meta).await {
+            let dial = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                result = outbound.dial_udp(&meta) => result,
+            };
+            let outbound_pkt = match dial {
                 Ok(pkt) => {
                     if let Some(b) = &breaker {
                         b.record_success(dial_start.elapsed());
@@ -601,7 +625,7 @@ pub struct ZurvanEngine {
     observatory: Mutex<Option<Arc<Observatory>>>,
     tracker: Arc<ConnectionTracker>,
     active_listeners: Mutex<BTreeMap<ListenerSpec, ActiveListener>>,
-    listener_hashes: Mutex<BTreeMap<String, [u8; 32]>>,
+    listener_hashes: Mutex<BTreeMap<String, InboundFingerprint>>,
     live_users: Arc<dashmap::DashMap<String, LiveInboundUsers>>,
     user_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
     inbound_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
@@ -687,7 +711,7 @@ impl ZurvanEngine {
         if bind_sockets {
             spawn_remote_ruleset_refreshers(&config, &snap, &bg_token);
             spawn_derp_services(&config, &bg_token);
-            spawn_reverse_bridges(&config, &snap, &tracker, &root_cancel, &bg_token);
+            spawn_reverse_bridges(&config, &snap, &tracker, &bg_token);
         }
 
         let live_users = Arc::new(dashmap::DashMap::new());
@@ -698,7 +722,6 @@ impl ZurvanEngine {
             let handler: Arc<dyn SessionHandler> = Arc::new(LiveSessionHandler {
                 snapshot: Arc::clone(&snap),
                 tracker: Arc::clone(&tracker),
-                root_cancel: root_cancel.clone(),
                 user_stats: Arc::clone(&user_stats),
                 inbound_stats: Arc::clone(&inbound_stats),
             });
@@ -894,6 +917,7 @@ impl ZurvanEngine {
                 }
             }
         }
+        self.tracker.kill_user(id);
         removed
     }
 
@@ -959,8 +983,12 @@ impl ZurvanEngine {
             .unwrap_or_default()
     }
 
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl, clippy::too_many_lines)]
     pub async fn reload(&self, new_config: Config) -> Result<ListenerDiff> {
+        self.reload_config(new_config, false).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub async fn reload_config(&self, new_config: Config, authoritative: bool) -> Result<ListenerDiff> {
         validate_config(&new_config).map_err(|e| ZurvanError::Other(e.to_string()))?;
 
         let old_snap = self.snapshot.load_full();
@@ -985,11 +1013,19 @@ impl ZurvanEngine {
         }
         let gen_id = self.generation.next();
 
-        let mut modified_specs: Vec<ListenerSpec> = Vec::new();
+        let mut modified_specs = Vec::new();
+        let mut rosters = Vec::new();
         if let Ok(old_hashes) = self.listener_hashes.lock() {
             for spec in &diff.unchanged {
-                if old_hashes.get(&spec.tag) != new_hashes.get(&spec.tag) {
+                let previous = old_hashes.get(&spec.tag);
+                let current = new_hashes.get(&spec.tag);
+                if previous.map(|h| h.listener) != current.map(|h| h.listener) {
                     modified_specs.push(spec.clone());
+                } else if (authoritative || previous != current)
+                    && let Some(ib) = new_config.inbounds.iter().find(|ib| ib.tag == spec.tag)
+                    && let InboundSettings::Vless { users, .. } = &ib.settings
+                {
+                    rosters.push((spec.tag.clone(), vless_table(users)?));
                 }
             }
         }
@@ -1000,7 +1036,6 @@ impl ZurvanEngine {
             let handler: Arc<dyn SessionHandler> = Arc::new(LiveSessionHandler {
                 snapshot: Arc::clone(&self.snapshot),
                 tracker: Arc::clone(&self.tracker),
-                root_cancel: self.root_cancel.clone(),
                 user_stats: Arc::clone(&self.user_stats),
                 inbound_stats: Arc::clone(&self.inbound_stats),
             });
@@ -1081,6 +1116,13 @@ impl ZurvanEngine {
             reverse_portals,
         });
 
+        for (tag, desired) in rosters {
+            if let Some(entry) = self.live_users.get(&tag)
+                && let LiveInboundUsers::Vless(table) = entry.value()
+            {
+                self.tracker.kill_revoked(&tag, &table.reconcile(desired));
+            }
+        }
         self.snapshot.store(new_snap);
 
         let new_bg_token = self.root_cancel.token().child_token();
@@ -1109,7 +1151,6 @@ impl ZurvanEngine {
                 &new_config,
                 &self.snapshot,
                 &self.tracker,
-                &self.root_cancel,
                 &new_bg_token,
             );
         }
@@ -1299,14 +1340,7 @@ fn spawn_live_inbound(
             decryption,
             transport,
         } => {
-            let table = VlessUserTable::new();
-            for u in users {
-                table.insert_uuid_str(
-                    u.name.clone().unwrap_or_else(|| u.uuid.expose().to_owned()),
-                    u.uuid.expose(),
-                    u.flow.clone(),
-                )?;
-            }
+            let table = vless_table(users)?;
             let security = build_vless_server_security(tls.as_ref())?;
             let srv_transport = match transport.as_ref() {
                 Some(TransportConfig::Ws { path, .. }) => ServerTransport::WebSocket {
@@ -1996,14 +2030,36 @@ pub fn build_outbounds_with_observatory(
     Ok((mgr, obs_groups))
 }
 
-fn build_inbound_hashes(cfg: &Config) -> BTreeMap<String, [u8; 32]> {
-    cfg.inbounds
-        .iter()
-        .map(|ib| {
-            let hash = blake3::hash(format!("{ib:?}").as_bytes());
-            (ib.tag.clone(), *hash.as_bytes())
-        })
-        .collect()
+fn vless_table(users: &[zurvan_config::VlessUser]) -> Result<VlessUserTable> {
+    let table = VlessUserTable::new();
+    for u in users {
+        table.insert_uuid_str(
+            u.name.clone().unwrap_or_else(|| u.uuid.expose().to_owned()),
+            u.uuid.expose(),
+            u.flow.clone(),
+        )?;
+    }
+    Ok(table)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InboundFingerprint {
+    listener: blake3::Hash,
+    roster: Option<blake3::Hash>,
+}
+
+fn build_inbound_hashes(cfg: &Config) -> BTreeMap<String, InboundFingerprint> {
+    cfg.inbounds.iter().cloned().map(|mut ib| {
+        let roster = if let InboundSettings::Vless { users, .. } = &mut ib.settings {
+            let hash = blake3::hash(&serde_json::to_vec(users).unwrap_or_default());
+            users.clear();
+            Some(hash)
+        } else {
+            None
+        };
+        let listener = blake3::hash(&serde_json::to_vec(&ib).unwrap_or_default());
+        (ib.tag, InboundFingerprint { listener, roster })
+    }).collect()
 }
 
 fn config_has_process_rules(cfg: &Config) -> bool {
@@ -4418,7 +4474,6 @@ fn spawn_reverse_bridges(
     cfg: &Config,
     snap: &Arc<ArcSwap<CoreSnapshot>>,
     tracker: &Arc<ConnectionTracker>,
-    root_cancel: &RootCancellation,
     cancel: &CancellationToken,
 ) {
     let Some(rev) = &cfg.reverse else {
@@ -4457,7 +4512,6 @@ fn spawn_reverse_bridges(
             .unwrap_or_default();
         let snap_ref = Arc::clone(snap);
         let tracker_ref = Arc::clone(tracker);
-        let root_ref = root_cancel.clone();
         let tok = cancel.clone();
         tokio::spawn(async move {
             let bridge_cfg = zurvan_proto::ReverseBridgeConfig {
@@ -4470,7 +4524,6 @@ fn spawn_reverse_bridges(
             zurvan_proto::run_reverse_bridge_loop(bridge_cfg, tok.clone(), move |dom| {
                 let s = Arc::clone(&snap_ref);
                 let tr = Arc::clone(&tracker_ref);
-                let rc = root_ref.clone();
                 let btag = tag.clone();
                 let target_ib_tag = target_inbound_tag.clone();
                 let loop_cancel = tok.clone();
@@ -4565,14 +4618,15 @@ fn spawn_reverse_bridges(
                             .await?
                     };
 
-                    let svc = rc.child_service(btag.as_str());
-                    let conn_cancel = svc.child_connection(portal_meta.id);
+                    let conn_cancel = zurvan_common::ConnectionCancellation::from_token(
+                        portal_meta.id, loop_cancel.child_token(),
+                    );
                     let guard = tr.try_register(portal_meta, conn_cancel)?;
                     let relay_res = copy_bidirectional_with_hook(
                         &mut portal_stream,
                         &mut target_stream,
                         &guard.counters(),
-                        &loop_cancel,
+                        &guard.cancellation().token(),
                         cur.relay_config,
                         &zurvan_net::LinuxSpliceFastPath::default(),
                     )

@@ -286,6 +286,10 @@ async fn handle_connection(
                 json!({ "error": err.to_string() }).to_string(),
             ),
         },
+        ("GET", "/api/v1/stats/snapshot") => match cp.traffic_snapshot() {
+            Some(data) => ("200 OK", "application/json", data.to_string()),
+            None => ("503 Service Unavailable", "application/json", r#"{"error":"engine unavailable"}"#.to_owned()),
+        },
         ("GET", "/api/v1/stats/users") => (
             "200 OK",
             "application/json",
@@ -298,10 +302,10 @@ async fn handle_connection(
             serde_json::to_string(&cp.query_inbound_stats(reset_flag))
                 .unwrap_or_else(|_| "[]".to_owned()),
         ),
-        ("POST", "/api/v1/reload") => {
+        ("POST", "/api/v1/reload" | "/api/v1/reconcile") => {
             let format = detect_config_format(req_content_type);
             match zurvan_config::load_from_str(body, format) {
-                Ok(cfg) => match cp.trigger_reload(cfg).await {
+                Ok(cfg) => match cp.apply_config(cfg, path == "/api/v1/reconcile").await {
                     Ok(()) => (
                         "200 OK",
                         "application/json",
