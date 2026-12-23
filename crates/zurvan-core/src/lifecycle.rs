@@ -697,7 +697,7 @@ impl ZurvanEngine {
     ) -> Result<Self> {
         validate_config(&config).map_err(|e| ZurvanError::Other(e.to_string()))?;
         let meter = if bind_sockets {
-            crate::meter::Meter::from_env()?
+            crate::meter::Meter::from_env(&config)?
         } else {
             None
         };

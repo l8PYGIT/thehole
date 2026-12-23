@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use zurvan_common::{BoxedStream, Result, SessionMeta, TrafficCounters, ZurvanError};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Grant {
     pub account: uuid::Uuid,
     pub epoch: uuid::Uuid,
@@ -39,6 +39,8 @@ struct Lease {
 
 pub struct Meter {
     db: Mutex<Connection>,
+    _owner: Option<std::fs::File>,
+    maximum: u64,
     ledger: uuid::Uuid,
     lease: RwLock<Option<Lease>>,
     pub update: tokio::sync::Mutex<Option<String>>,
@@ -71,20 +73,58 @@ fn now() -> Result<u64> {
 }
 
 impl Meter {
-    pub fn from_env() -> Result<Option<Arc<Self>>> {
+    fn fingerprint(config: &zurvan_config::Config) -> Result<String> {
+        let value = serde_json::to_value(config).map_err(failed)?;
+        Ok(blake3::hash(&serde_json::to_vec(&value).map_err(failed)?).to_string())
+    }
+
+    pub fn from_env(config: &zurvan_config::Config) -> Result<Option<Arc<Self>>> {
         std::env::var_os("THEHOLE_LEDGER")
             .map(|path| {
                 if path.is_empty() || path == ":memory:" {
                     return Err(failed("persistent file required"));
                 }
-                Self::open(Connection::open(path).map_err(failed)?)
+                let maximum = std::env::var("THEHOLE_OFFLINE_MAX_SECS")
+                    .map_or(Ok(120), |v| v.parse::<u64>())
+                    .map_err(failed)?;
+                if !(120..=3600).contains(&maximum) {
+                    return Err(failed("invalid offline limit"));
+                }
+                let owner = std::fs::File::options()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(failed)?;
+                owner.try_lock().map_err(failed)?;
+                let digest = if maximum > 120 {
+                    Self::fingerprint(config)?
+                } else {
+                    String::new()
+                };
+                Self::recover(
+                    Connection::open(path).map_err(failed)?,
+                    maximum,
+                    &digest,
+                    Some(owner),
+                )
             })
             .transpose()
     }
 
+    #[cfg(test)]
     fn open(db: Connection) -> Result<Arc<Self>> {
+        Self::recover(db, 120, "", None)
+    }
+
+    fn recover(
+        db: Connection,
+        maximum: u64,
+        digest: &str,
+        owner: Option<std::fs::File>,
+    ) -> Result<Arc<Self>> {
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS offline(singleton INTEGER PRIMARY KEY CHECK(singleton=1),ledger TEXT,lease TEXT,issued INTEGER,until INTEGER,digest TEXT,grants TEXT);
             CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
             INSERT OR IGNORE INTO identity VALUES(2,'00000000-0000-0000-0000-000000000000');
             CREATE TABLE IF NOT EXISTS usage(account TEXT, epoch TEXT, tag TEXT,
@@ -112,10 +152,28 @@ impl Meter {
                 row.get(0)
             })
             .map_err(failed)?;
+        let time = now()?;
+        let mut lease = None;
+        if maximum > 120 {
+            use rusqlite::OptionalExtension;
+            let stored:Option<(u64,String)>=db.query_row("SELECT until,grants FROM offline WHERE ledger=? AND lease=(SELECT value FROM identity WHERE id=2) AND issued<=? AND until>? AND until-issued<=? AND digest=?",params![id,time,time,maximum,digest],|row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(failed)?;
+            if let Some((until, json)) = stored {
+                lease = Some(Lease {
+                    deadline: Instant::now() + Duration::from_secs(until - time),
+                    until,
+                    grants: serde_json::from_str(&json).map_err(failed)?,
+                });
+            }
+        }
+        if lease.is_none() {
+            db.execute("DELETE FROM offline", []).map_err(failed)?;
+        }
         Ok(Arc::new(Self {
+            _owner: owner,
+            maximum,
             db: Mutex::new(db),
             ledger: id.parse().map_err(failed)?,
-            lease: RwLock::new(None),
+            lease: RwLock::new(lease),
             update: tokio::sync::Mutex::new(None),
         }))
     }
@@ -142,7 +200,7 @@ impl Meter {
         }
         if policy.ledger != self.ledger
             || policy.until <= t
-            || policy.until > t + 120
+            || policy.until > t + self.maximum
             || policy.grants.values().any(|g| {
                 g.limit.is_some_and(|n| n < 0)
                     || g.raw_limit.is_some_and(|n| n < 0)
@@ -158,10 +216,22 @@ impl Meter {
     pub fn install(&self, policy: Policy) -> Result<()> {
         self.validate(&policy)?;
         let deadline = Instant::now() + Duration::from_secs(policy.until.saturating_sub(now()?));
-        let updated = self
-            .db
-            .lock()
-            .map_err(failed)?
+        let cached = if self.maximum > 120 {
+            let config = zurvan_config::load_from_str(
+                &policy.config_toml,
+                Some(zurvan_config::ConfigFormat::Toml),
+            )
+            .map_err(failed)?;
+            Some((
+                Self::fingerprint(&config)?,
+                serde_json::to_string(&policy.grants).map_err(failed)?,
+            ))
+        } else {
+            None
+        };
+        let mut db = self.db.lock().map_err(failed)?;
+        let tx = db.transaction().map_err(failed)?;
+        let updated = tx
             .execute(
                 "UPDATE identity SET value=?1 WHERE id=2 AND value=?2",
                 params![
@@ -173,6 +243,21 @@ impl Meter {
         if updated != 1 {
             return Err(failed("policy changed during installation"));
         }
+        if let Some((digest, json)) = cached {
+            tx.execute(
+                "INSERT OR REPLACE INTO offline VALUES(1,?,?,?,?,?,?)",
+                params![
+                    self.ledger.to_string(),
+                    policy.lease_id.to_string(),
+                    now()?,
+                    policy.until,
+                    digest,
+                    json
+                ],
+            )
+            .map_err(failed)?;
+        }
+        tx.commit().map_err(failed)?;
         *self.lease.write().map_err(failed)? = Some(Lease {
             deadline,
             until: policy.until,
@@ -444,6 +529,51 @@ impl std::fmt::Debug for Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_recovery_is_bounded_and_bound_to_config_and_history() {
+        let config = r#"[[outbounds]]
+tag="direct"
+type="direct"
+[route]
+final="direct"
+"#;
+        let parsed =
+            zurvan_config::load_from_str(config, Some(zurvan_config::ConfigFormat::Toml)).unwrap();
+        let digest = Meter::fingerprint(&parsed).unwrap();
+        for (change, expected) in [
+            ("SELECT 1", true),
+            ("UPDATE offline SET until=0", false),
+            ("UPDATE offline SET issued=issued+600", false),
+            ("UPDATE offline SET digest='other'", false),
+            ("UPDATE offline SET ledger='other'", false),
+            ("UPDATE offline SET lease='other'", false),
+            ("UPDATE offline SET until=issued+901", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ledger");
+            let open =
+                || Meter::recover(Connection::open(&path).unwrap(), 900, &digest, None).unwrap();
+            let m = open();
+            let until = now().unwrap() + 800;
+            let policy = Policy {
+                ledger: m.ledger,
+                lease_id: uuid::Uuid::new_v4(),
+                previous_lease: uuid::Uuid::nil(),
+                config_toml: config.into(),
+                until,
+                grants: BTreeMap::new(),
+            };
+            m.install(policy).unwrap();
+            m.db.lock().unwrap().execute_batch(change).unwrap();
+            drop(m);
+            let restored = open();
+            assert_eq!(
+                restored.lease.read().unwrap().as_ref().map(|l| l.until),
+                expected.then_some(until)
+            );
+        }
+    }
+
     #[test]
     fn rejects_replayed_grant_after_restart() {
         let dir = tempfile::tempdir().unwrap();
