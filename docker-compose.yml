@@ -1,0 +1,22 @@
+services:
+  core:
+    image: ghcr.io/l8pygit/thehole:rustops
+    pull_policy: always
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:19090:9090"
+      - "127.0.0.1:18443:18443"
+    environment:
+      DIDVAN_ZURVAN_TOKEN: "${DIDVAN_ZURVAN_TOKEN:?required}"
+      THEHOLE_WORKER_TOKEN: "${THEHOLE_WORKER_TOKEN:-}"
+      THEHOLE_STACK_API: "1"
+      THEHOLE_LEDGER: /data/core.ledger
+    volumes:
+      - core_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9090/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+volumes:
+  core_data:

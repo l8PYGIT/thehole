@@ -1,0 +1,51 @@
+name: RustOps image
+on:
+  push:
+    branches: [codex/worker-ingress]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: rustops-image
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/codex/worker-ingress'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker compose --env-file .env.example config --quiet
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: |
+            ghcr.io/l8pygit/thehole:rustops
+            ghcr.io/l8pygit/thehole:${{ github.sha }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Check container readiness
+        run: |
+          set -eu
+          export DIDVAN_ZURVAN_TOKEN=$(openssl rand -hex 32)
+          docker network create --internal pair
+          docker run -d --name thehole --network pair -e DIDVAN_ZURVAN_TOKEN -e THEHOLE_STACK_API=1 -e THEHOLE_LEDGER=/data/core.ledger -v ledger:/data ghcr.io/l8pygit/thehole:rustops
+          docker exec thehole curl --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:9090/health
+      - name: Publish tested image
+        run: |
+          docker push ghcr.io/l8pygit/thehole:${{ github.sha }}
+          docker push ghcr.io/l8pygit/thehole:rustops

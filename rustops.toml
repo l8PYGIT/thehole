@@ -1,0 +1,26 @@
+schema_version = 1
+
+[project]
+name = "thehole"
+runtime = "compose"
+
+[network]
+alias = "thehole"
+shared_network = false
+
+[compose]
+file = "docker-compose.yml"
+service = "core"
+
+[env]
+required = ["DIDVAN_ZURVAN_TOKEN"]
+
+[healthcheck]
+type = "http"
+target = "http://127.0.0.1:19090/health"
+timeout_secs = 30
+
+[deployment]
+trigger = "github_actions"
+ci_workflow = "RustOps image"
+rollback_on_failure = true

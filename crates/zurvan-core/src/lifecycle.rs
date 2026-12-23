@@ -716,11 +716,17 @@ impl ZurvanEngine {
                         .rest_listen
                         .as_deref()
                         .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
-                        .is_some_and(|addr| addr.ip().is_loopback())
+                        .is_some_and(|addr| {
+                            addr.ip().is_loopback()
+                                || (addr == std::net::SocketAddr::from(([0, 0, 0, 0], 9090))
+                                    && api.require_ledger
+                                    && api.metrics_listen.is_none()
+                                    && std::env::var("THEHOLE_STACK_API").as_deref() == Ok("1"))
+                        })
                     && api.grpc_listen.is_none()
             })
         {
-            return Err(ZurvanError::Other("managed mode requires a loopback REST API with a private 32-byte secret and no gRPC listener".into()));
+            return Err(ZurvanError::Other("managed mode requires a loopback or explicitly enabled stack REST API with a private 32-byte secret and no gRPC listener".into()));
         }
         let generation = GenerationCounter::default();
         let gen_id = generation.next();

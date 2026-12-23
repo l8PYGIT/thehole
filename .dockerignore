@@ -1,0 +1,17 @@
+.git
+.env*
+**/.env*
+**/target
+**/dist
+**/node_modules
+**/.venv
+**/__pycache__
+**/*.db*
+**/*.sqlite*
+**/*.ledger*
+**/*.log
+**/*.pem
+**/*.key
+**/zurvan.toml
+backups
+certs

@@ -2,6 +2,10 @@
 
 Public fork of [Zurvan](https://github.com/Zurvan-Core/Zurvan) for [گذر](https://github.com/l8PYGIT/gozar), modified 2026-12-23 under AGPL-3.0.
 
+## RustOps
+
+See [the isolated vpnforgods stack guide](RUSTOPS.md) for image builds, private networking, persistent storage and deployment checks.
+
 ## Worker branch
 
 This branch adds an optional [Cloudflare Worker over WSS](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/worker/README.md). Build both projects from their matching Worker branches. The v0.2.0 release archives do not include this feature. The protected VLESS inbound requires TLS and a separate relay token.
