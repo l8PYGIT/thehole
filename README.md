@@ -18,7 +18,7 @@ cargo test --locked -p zurvan-core --test runtime_parity_e2e live_user_hot_add_b
 bash packaging/package-release.sh
 ```
 
-The [paired test](https://github.com/l8PYGIT/gozar/blob/v0.2.0/tests/lifecycle.py) uses sibling checkouts, Python Requests, iproute2 and Linux user and network namespaces. Run in the Gozar checkout after building both projects. The test only uses loopback. Set `GOZAR_SOAK_SECONDS=259200` for endurance testing and optionally `GOZAR_SOAK_EDGE=1` for the agent path. To run the separate REALITY test, set `GOZAR_XRAY` to an absolute Xray 26.12.22 binary path and leave `GOZAR_SOAK_EDGE` unset. This test needs OpenSSL, Python with TLS 1.3, and the bundled worker. Without a soak duration it tests failure recovery and revocation.
+The [paired test](https://github.com/l8PYGIT/gozar/blob/v0.2.0/tests/lifecycle.py) uses sibling checkouts, Python Requests, iproute2 and Linux user and network namespaces. Run in the Gozar checkout after building both projects. The test only uses loopback. Set `GOZAR_SOAK_SECONDS=7200` for the two-hour release check and optionally `GOZAR_SOAK_EDGE=1` for the agent path. To run the separate REALITY test, set `GOZAR_XRAY` to an absolute Xray 26.12.22 binary path and leave `GOZAR_SOAK_EDGE` unset. This test needs OpenSSL, Python with TLS 1.3, and the bundled worker. Without a soak duration it tests failure recovery and revocation.
 
 ```bash
 unshare --user --map-root-user --net bash -c 'ip link set lo up && python3 -u tests/lifecycle.py target/release ../thehole/target/release/zurvan'
