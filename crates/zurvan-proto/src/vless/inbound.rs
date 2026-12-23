@@ -111,52 +111,67 @@ impl Inbound for VlessInbound {
     }
 
     fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            let listener =
-                TcpListenerFactory::new(self.listener_options.clone()).bind_tokio(self.listen)?;
-            let xhttp_registry =
-                zurvan_transport::XhttpSessionRegistry::new(zurvan_transport::XhttpConfig::default());
+        Box::pin(async move { self.serve(self.bind_listener()?, cancel).await })
+    }
+}
 
-            loop {
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    res = listener.accept() => {
-                        let (tcp, peer) = res?;
-                        let _ = tcp.set_nodelay(true);
-                        let tag = self.tag.clone();
-                        let users = Arc::clone(&self.users);
-                        let security = Arc::clone(&self.security);
-                        let transport = self.transport.clone();
-                        let decryption = self.decryption.clone();
-                        let finalmask_steps = self.finalmask_steps.clone();
-                        let handler = Arc::clone(&self.handler);
-                        let xhttp_reg = Arc::clone(&xhttp_registry);
-                        let conn_cancel = cancel.child_token();
+impl VlessInbound {
+    fn bind_listener(&self) -> Result<tokio::net::TcpListener> {
+        TcpListenerFactory::new(self.listener_options.clone()).bind_tokio(self.listen)
+    }
 
-                        tokio::spawn(async move {
-                            if let Err(err) = serve_vless_connection(
-                                tag,
-                                peer,
-                                tcp,
-                                users,
-                                security,
-                                transport,
-                                decryption,
-                                finalmask_steps,
-                                xhttp_reg,
-                                handler,
-                                conn_cancel,
-                            )
-                            .await
-                            {
-                                debug!(peer = %peer, error = %err, "VLESS inbound session ended");
-                            }
-                        });
-                    }
+    pub fn bind(self, cancel: CancellationToken) -> Result<BoxFuture<'static, Result<()>>> {
+        let listener = self.bind_listener()?;
+        Ok(Box::pin(async move { self.serve(listener, cancel).await }))
+    }
+
+    async fn serve(
+        &self,
+        listener: tokio::net::TcpListener,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let xhttp_registry =
+            zurvan_transport::XhttpSessionRegistry::new(zurvan_transport::XhttpConfig::default());
+
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                res = listener.accept() => {
+                    let (tcp, peer) = res?;
+                    let _ = tcp.set_nodelay(true);
+                    let tag = self.tag.clone();
+                    let users = Arc::clone(&self.users);
+                    let security = Arc::clone(&self.security);
+                    let transport = self.transport.clone();
+                    let decryption = self.decryption.clone();
+                    let finalmask_steps = self.finalmask_steps.clone();
+                    let handler = Arc::clone(&self.handler);
+                    let xhttp_reg = Arc::clone(&xhttp_registry);
+                    let conn_cancel = cancel.child_token();
+
+                    tokio::spawn(async move {
+                        if let Err(err) = serve_vless_connection(
+                            tag,
+                            peer,
+                            tcp,
+                            users,
+                            security,
+                            transport,
+                            decryption,
+                            finalmask_steps,
+                            xhttp_reg,
+                            handler,
+                            conn_cancel,
+                        )
+                        .await
+                        {
+                            debug!(peer = %peer, error = %err, "VLESS inbound session ended");
+                        }
+                    });
                 }
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 

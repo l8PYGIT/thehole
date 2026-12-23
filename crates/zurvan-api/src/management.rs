@@ -445,14 +445,18 @@ impl ControlPlane {
             .ok_or_else(|| ZurvanError::Other("THEHOLE_LEDGER required".into()))?;
         let mut current = meter.update.lock().await;
         meter.validate(&policy)?;
-        if current.as_deref() != Some(&policy.config_toml) {
+        if current.as_deref() != Some(&policy.config_toml) || !engine.listeners_ready() {
             let config = zurvan_config::load_from_str(
                 &policy.config_toml,
                 Some(zurvan_config::ConfigFormat::Toml),
             )
             .map_err(|e| ZurvanError::Other(e.to_string()))?;
+            *current = None;
             self.apply_config(config, true).await?;
             *current = Some(policy.config_toml.clone());
+        }
+        if !engine.listeners_ready() {
+            return Err(ZurvanError::Other("managed listener not running".into()));
         }
         meter.install(policy)
     }

@@ -49,3 +49,5 @@ Managed profiles are limited to VLESS. The isolated reference test covers VLESS 
 ## Control plane
 
 Use a single authenticated writer. The agent reads `GET /api/v1/stats/snapshot`, reports cumulative usage to Gozar, then posts the controller policy to `POST /api/v1/managed`. Policies carry `config_toml`, `ledger`, `until` and `grants`. The core validates the ledger and a maximum 120 second lifetime and ties each permission to the account, epoch, inbound and expiry. Do not mix direct legacy user changes with managed policy writes. Restarting a managed core requires a fresh policy.
+
+Managed VLESS listeners must acquire their TCP sockets before the core confirms a configuration. A bind error rejects that revision. The controller cannot advertise a new grant on the failed port. Resolve the port conflict and allow the next synchronization to retry. An earlier confirmed lease can remain visible until it expires. A successful bind does not establish reachability from a client network.

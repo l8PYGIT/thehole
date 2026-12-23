@@ -138,6 +138,8 @@ impl std::fmt::Debug for CoreSnapshot {
 
 #[derive(Debug)]
 struct ActiveListener {
+    _shutdown: tokio_util::sync::DropGuard,
+    activate: Option<tokio::sync::oneshot::Sender<()>>,
     cancel: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
     needs_teardown: bool,
@@ -821,6 +823,12 @@ impl ZurvanEngine {
             }
         }
 
+        for listener in active_map.values_mut() {
+            if let Some(activate) = listener.activate.take() {
+                let _ = activate.send(());
+            }
+        }
+
         Ok(Self {
             meter,
             snapshot: snap,
@@ -1057,6 +1065,15 @@ impl ZurvanEngine {
         self.reload_config(new_config, false).await
     }
 
+    pub fn listeners_ready(&self) -> bool {
+        !self.bind_sockets
+            || self.active_listeners.lock().is_ok_and(|listeners| {
+                self.snapshot.load().listeners.iter().all(|spec| {
+                    listeners.get(spec).is_some_and(|active| !active.handle.is_finished())
+                })
+            })
+    }
+
     #[allow(clippy::too_many_lines)]
     pub async fn reload_config(&self, new_config: Config, authoritative: bool) -> Result<ListenerDiff> {
         validate_config(&new_config).map_err(|e| ZurvanError::Other(e.to_string()))?;
@@ -1089,7 +1106,11 @@ impl ZurvanEngine {
             for spec in &diff.unchanged {
                 let previous = old_hashes.get(&spec.tag);
                 let current = new_hashes.get(&spec.tag);
-                if previous.map(|h| h.listener) != current.map(|h| h.listener) {
+                let stopped = self.bind_sockets
+                    && !self.active_listeners.lock().is_ok_and(|listeners| {
+                        listeners.get(spec).is_some_and(|active| !active.handle.is_finished())
+                    });
+                if stopped || previous.map(|h| h.listener) != current.map(|h| h.listener) {
                     modified_specs.push(spec.clone());
                 } else if (authoritative || previous != current)
                     && let Some(ib) = new_config.inbounds.iter().find(|ib| ib.tag == spec.tag)
@@ -1100,6 +1121,7 @@ impl ZurvanEngine {
             }
         }
 
+        let staged_users = Arc::new(dashmap::DashMap::new());
         let mut newly_bound: Vec<(ListenerSpec, ActiveListener)> = Vec::new();
         let mut restarted_bound: Vec<(ListenerSpec, ActiveListener)> = Vec::new();
         if self.bind_sockets {
@@ -1129,7 +1151,7 @@ impl ZurvanEngine {
                         spec,
                         &upstream_ips,
                         Arc::clone(&handler),
-                        &self.live_users,
+                        &staged_users,
                         &self.root_cancel.token(),
                     )?;
                     newly_bound.push((spec.clone(), active));
@@ -1152,7 +1174,7 @@ impl ZurvanEngine {
                         spec,
                         &upstream_ips,
                         Arc::clone(&handler),
-                        &self.live_users,
+                        &staged_users,
                         &self.root_cancel.token(),
                     )?;
                     restarted_bound.push((spec.clone(), active));
@@ -1227,17 +1249,20 @@ impl ZurvanEngine {
         }
 
         if let Ok(mut map) = self.active_listeners.lock() {
-            for (spec, active) in newly_bound {
-                map.insert(spec, active);
-            }
-            for (spec, active) in restarted_bound {
-                map.insert(spec, active);
-            }
             for removed in &diff.removed {
                 if let Some(old) = map.remove(removed) {
                     old.cancel.cancel();
                 }
                 self.live_users.remove(&removed.tag);
+            }
+            for (spec, mut active) in newly_bound.into_iter().chain(restarted_bound) {
+                if let Some((tag, users)) = staged_users.remove(&spec.tag) {
+                    self.live_users.insert(tag, users);
+                }
+                if let Some(activate) = active.activate.take() {
+                    let _ = activate.send(());
+                }
+                map.insert(spec, active);
             }
         }
         if let Ok(mut hash_guard) = self.listener_hashes.lock() {
@@ -1461,8 +1486,24 @@ fn spawn_live_inbound(
                 .with_decryption(dec_cfg)
                 .with_finalmask(fm_steps)
                 .with_listener_options(lopts);
-            live_users.insert(tag.clone(), LiveInboundUsers::Vless(ib.users_handle()));
-            Arc::new(ib)
+            let users = ib.users_handle();
+            let serve = ib.bind(run_cancel)?;
+            live_users.insert(tag.clone(), LiveInboundUsers::Vless(users));
+            let (activate, ready) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(async move {
+                if ready.await.is_ok()
+                    && let Err(err) = serve.await
+                {
+                    warn!(tag = %tag, addr = %bind_addr, error = %err, "VLESS listener failed");
+                }
+            });
+            return Ok(ActiveListener {
+                _shutdown: child_cancel.clone().drop_guard(),
+                activate: Some(activate),
+                cancel: child_cancel,
+                handle,
+                needs_teardown: false,
+            });
         }
         InboundSettings::Vmess {
             users,
@@ -1959,6 +2000,8 @@ fn spawn_live_inbound(
     });
 
     Ok(ActiveListener {
+        _shutdown: child_cancel.clone().drop_guard(),
+        activate: None,
         cancel: child_cancel,
         handle,
         needs_teardown,

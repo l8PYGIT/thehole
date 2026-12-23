@@ -70,3 +70,52 @@ final = "direct"
     assert_eq!(anti_dos.tracked_ips(), 0);
     assert_eq!(engine.shutdown(Duration::from_millis(100)).await, 0);
 }
+
+#[tokio::test]
+async fn vless_bind_failure_rejects_the_whole_revision_and_allows_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+[route]
+final = "direct"
+"#;
+    let tracker = ConnectionTracker::new(TrackerConfig::default());
+    let initial = load_from_str(base, Some(ConfigFormat::Toml))?;
+    let engine = ZurvanEngine::start(initial, tracker, true).await?;
+    let previous = engine.snapshot().generation;
+    let first = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let busy = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let a = first.local_addr()?;
+    let b = busy.local_addr()?;
+    let mut revision = base.to_owned();
+    for (tag, addr) in [("a", a), ("b", b)] {
+        revision.push_str(&format!(
+            r#"
+[[inbounds]]
+tag = "{tag}"
+type = "vless"
+listen = "127.0.0.1"
+listen_port = {}
+users = [{{ name = "test", uuid = "ca827b7a-8858-405e-b7f5-bef7558d72c1" }}]
+"#,
+            addr.port()
+        ));
+    }
+    drop(first);
+    let next = load_from_str(&revision, Some(ConfigFormat::Toml))?;
+    assert!(engine.reload_config(next.clone(), true).await.is_err());
+    assert_eq!(engine.snapshot().generation, previous);
+    assert!(engine.snapshot().listeners.is_empty());
+    tokio::task::yield_now().await;
+    drop(std::net::TcpListener::bind(a)?);
+    drop(busy);
+    engine.reload_config(next, true).await?;
+    assert!(engine.listeners_ready());
+    for addr in [a, b] {
+        tokio::net::TcpStream::connect(addr).await?;
+    }
+    engine.shutdown(Duration::from_secs(1)).await;
+    Ok(())
+}
