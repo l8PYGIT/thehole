@@ -585,13 +585,14 @@ impl SessionHandler for LiveSessionHandler {
                                 return Err(err);
                             }
                         };
-                        if let Some(p) = &permit {
-                            p.reserve(n, true).await?;
+                        let reservation = if let Some(p) = &permit {
+                            let ticket = p.reserve(n, true).await?;
                             p.check()?;
-                        }
+                            Some((p, ticket))
+                        } else { None };
                         let sent = outbound_pkt.send_to(&up_buf[..n], &target).await;
-                        if let Some(p) = &permit {
-                            p.settle(n, if sent.is_ok() { n } else { 0 }, true).await?;
+                        if let Some((p, ticket)) = reservation {
+                            p.settle(ticket, if sent.is_ok() { n } else { 0 }, true).await?;
                         }
                         if let Err(err) = sent {
                             warn!(
@@ -619,13 +620,14 @@ impl SessionHandler for LiveSessionHandler {
                                 return Err(err);
                             }
                         };
-                        if let Some(p) = &permit {
-                            p.reserve(n, true).await?;
+                        let reservation = if let Some(p) = &permit {
+                            let ticket = p.reserve(n, true).await?;
                             p.check()?;
-                        }
+                            Some((p, ticket))
+                        } else { None };
                         let sent = client_pkt.send_to(&down_buf[..n], &src).await;
-                        if let Some(p) = &permit {
-                            p.settle(n, if sent.is_ok() { n } else { 0 }, false).await?;
+                        if let Some((p, ticket)) = reservation {
+                            p.settle(ticket, if sent.is_ok() { n } else { 0 }, false).await?;
                         }
                         if let Err(err) = sent {
                             warn!(
