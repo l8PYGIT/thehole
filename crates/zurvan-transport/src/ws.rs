@@ -14,6 +14,24 @@ use tokio_tungstenite::tungstenite::handshake::server::{
     Request as WsServerRequest, Response as WsServerResponse,
 };
 use zurvan_common::{ProxyStream, Result, ZurvanError};
+use zurvan_crypto::SecretKey;
+
+fn worker_authorized(req: &WsServerRequest, path: &str, key: &SecretKey<64>) -> bool {
+    if req.uri().path() != path
+        || req.uri().query().is_some()
+        || req.headers().contains_key("sec-websocket-protocol")
+    {
+        return false;
+    }
+    let mut tokens = req.headers().get_all("x-gozar-worker").iter();
+    let Some(token) = tokens.next() else {
+        return false;
+    };
+    let Ok(bytes) = token.as_bytes().try_into() else {
+        return false;
+    };
+    tokens.next().is_none() && key.ct_eq(&SecretKey::new(bytes))
+}
 
 #[derive(Debug, Clone)]
 pub struct WsConfig {
@@ -104,6 +122,23 @@ impl<S: ProxyStream> WsStream<S> {
     }
 
     pub async fn accept(stream: S, config: &WsConfig) -> Result<Self> {
+        Self::accept_inner(stream, config, None).await
+    }
+
+    pub async fn accept_worker(stream: S, path: &str, key: &SecretKey<64>) -> Result<Self> {
+        let config = WsConfig {
+            path: path.to_owned(),
+            max_early_data: 0,
+            ..WsConfig::default()
+        };
+        Self::accept_inner(stream, &config, Some(key)).await
+    }
+
+    async fn accept_inner(
+        stream: S,
+        config: &WsConfig,
+        key: Option<&SecretKey<64>>,
+    ) -> Result<Self> {
         let mut extracted_early = Bytes::new();
         let header_name = config.early_data_header.clone();
         let max_ed = config.max_early_data;
@@ -111,6 +146,13 @@ impl<S: ProxyStream> WsStream<S> {
         let ws = tokio_tungstenite::accept_hdr_async(
             stream,
             |req: &WsServerRequest, mut resp: WsServerResponse| {
+                if let Some(key) = key
+                    && !worker_authorized(req, &config.path, key)
+                {
+                    let mut denied = http::Response::new(None);
+                    *denied.status_mut() = http::StatusCode::FORBIDDEN;
+                    return Err(denied);
+                }
                 if max_ed > 0
                     && let Some(val) = req.headers().get(&header_name)
                     && let Ok(s) = val.to_str()
@@ -207,3 +249,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 }
 
 impl<S: ProxyStream> ProxyStream for WsStream<S> {}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn require_one_correct_credential() -> Result<()> {
+        let key = SecretKey::new([b'a'; 64]);
+        let mut req = Request::builder()
+            .uri("/service")
+            .body(())
+            .map_err(|error| ZurvanError::Protocol(error.to_string()))?;
+        assert!(!worker_authorized(&req, "/service", &key));
+        let header = http::HeaderValue::from_bytes(key.as_bytes())
+            .map_err(|error| ZurvanError::Protocol(error.to_string()))?;
+        req.headers_mut().insert("x-gozar-worker", header.clone());
+        assert!(worker_authorized(&req, "/service", &key));
+        assert!(!worker_authorized(&req, "/second", &key));
+        req.headers_mut().append("x-gozar-worker", header);
+        assert!(!worker_authorized(&req, "/service", &key));
+        Ok(())
+    }
+}

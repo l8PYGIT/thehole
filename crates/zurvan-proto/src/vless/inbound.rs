@@ -197,7 +197,7 @@ async fn serve_vless_connection(
     let tls_or_reality = !matches!(security.as_ref(), VlessServerSecurity::None);
     let transport_name = match &transport {
         ServerTransport::Raw => "tcp",
-        ServerTransport::WebSocket { .. } => "ws",
+        ServerTransport::WebSocket { .. } | ServerTransport::WorkerWebSocket { .. } => "ws",
         ServerTransport::HttpUpgrade { .. } => "httpupgrade",
         ServerTransport::Xhttp { .. } => "xhttp",
         ServerTransport::Grpc { .. } => "grpc",

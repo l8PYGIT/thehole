@@ -13,6 +13,10 @@ use zurvan_transport::{
 pub enum ServerTransport {
     #[default]
     Raw,
+    WorkerWebSocket {
+        path: String,
+        key: zurvan_crypto::SecretKey<64>,
+    },
     WebSocket {
         path: String,
     },
@@ -255,6 +259,9 @@ pub async fn accept_server_transport_with_xhttp_registry(
 ) -> Result<BoxedStream> {
     match transport {
         ServerTransport::Raw => Ok(stream),
+        ServerTransport::WorkerWebSocket { path, key } => {
+            Ok(Box::new(WsStream::accept_worker(stream, path, key).await?))
+        }
         ServerTransport::WebSocket { path } => {
             let ws_cfg = WsConfig {
                 path: path.clone(),

@@ -1076,6 +1076,10 @@ pub enum TransportConfig {
         #[serde(default)]
         download_settings: Option<Box<XhttpDownloadSettings>>,
     },
+    WorkerWs {
+        path: String,
+        host: String,
+    },
     Ws {
         #[serde(default)]
         path: Option<String>,

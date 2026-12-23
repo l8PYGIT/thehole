@@ -1439,6 +1439,11 @@ fn spawn_live_inbound(
             let table = vless_table(users)?;
             let security = build_vless_server_security(tls.as_ref())?;
             let srv_transport = match transport.as_ref() {
+                Some(TransportConfig::WorkerWs { path, .. }) => worker_transport(
+                    path,
+                    matches!(security, VlessServerSecurity::Tls(_)),
+                    std::env::var("THEHOLE_WORKER_TOKEN").ok().as_deref(),
+                )?,
                 Some(TransportConfig::Ws { path, .. }) => ServerTransport::WebSocket {
                     path: path.clone().unwrap_or_else(|| "/".to_owned()),
                 },
@@ -1518,6 +1523,9 @@ fn spawn_live_inbound(
             }
             let tls_srv = build_tls_server_opt(tls.as_ref())?;
             let srv_transport = match transport.as_ref() {
+                Some(TransportConfig::WorkerWs { .. }) => {
+                    return Err(ZurvanError::Protocol("worker-ws requires VLESS".into()));
+                }
                 Some(TransportConfig::Ws { path, .. }) => ServerTransport::WebSocket {
                     path: path.clone().unwrap_or_else(|| "/".to_owned()),
                 },
@@ -2067,6 +2075,30 @@ fn build_tls_server_opt(
     Ok(Some(Arc::new(srv)))
 }
 
+fn worker_transport(path: &str, tls: bool, token: Option<&str>) -> Result<ServerTransport> {
+    let segment = path.strip_prefix('/').unwrap_or_default();
+    if !tls
+        || !(1..=96).contains(&segment.len())
+        || !segment
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return Err(ZurvanError::Protocol(
+            "worker-ws requires TLS and a single path segment".into(),
+        ));
+    }
+    let key = token
+        .filter(|value| value.bytes().all(|c| c.is_ascii_hexdigit()))
+        .and_then(|value| value.as_bytes().try_into().ok())
+        .ok_or_else(|| {
+            ZurvanError::Protocol("worker-ws requires a 64-digit hex THEHOLE_WORKER_TOKEN".into())
+        })?;
+    Ok(ServerTransport::WorkerWebSocket {
+        path: path.to_owned(),
+        key: zurvan_crypto::SecretKey::new(key),
+    })
+}
+
 fn build_vless_server_security(tls: Option<&TlsServerConfig>) -> Result<VlessServerSecurity> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -2382,6 +2414,9 @@ fn build_outbounds_full_with_statuses(
                     _ => VlessSecurity::None,
                 };
                 let tr = match transport {
+                    Some(TransportConfig::WorkerWs { .. }) => {
+                        return Err(ZurvanError::Protocol("worker-ws is inbound only".into()));
+                    }
                     Some(TransportConfig::Ws { path, host, .. }) => VlessTransport::Ws {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
                         host: host.clone(),
@@ -2463,6 +2498,9 @@ fn build_outbounds_full_with_statuses(
                     _ => VlessSecurity::None,
                 };
                 let tr = match transport {
+                    Some(TransportConfig::WorkerWs { .. }) => {
+                        return Err(ZurvanError::Protocol("worker-ws is inbound only".into()));
+                    }
                     Some(TransportConfig::Ws { path, host, .. }) => VlessTransport::Ws {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
                         host: host.clone(),
@@ -2669,6 +2707,9 @@ fn build_outbounds_full_with_statuses(
                     },
                 };
                 let tr = match transport {
+                    Some(TransportConfig::WorkerWs { .. }) => {
+                        return Err(ZurvanError::Protocol("worker-ws is inbound only".into()));
+                    }
                     Some(TransportConfig::Ws { path, host, .. }) => VlessTransport::Ws {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
                         host: host.clone(),
@@ -4766,5 +4807,26 @@ fn spawn_reverse_bridges(
             })
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::worker_transport;
+
+    #[test]
+    fn require_tls_path_and_key() {
+        let token = "af".repeat(32);
+        let valid = Some(token.as_str());
+        assert!(worker_transport("/service", true, valid).is_ok());
+        assert!(worker_transport("/service", false, valid).is_err());
+        assert!(worker_transport("/service", true, None).is_err());
+        assert!(worker_transport("/service", true, Some("bad")).is_err());
+        assert!(worker_transport("/service", true, Some(&"z".repeat(64))).is_err());
+        for path in ["", "/", "/x/y", "/x?token=abc", "/."] {
+            assert!(worker_transport(path, true, valid).is_err());
+        }
+        let transport = worker_transport("/service", true, valid);
+        assert!(!format!("{transport:?}").contains(&token));
     }
 }

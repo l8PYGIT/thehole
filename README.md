@@ -2,6 +2,10 @@
 
 Public fork of [Zurvan](https://github.com/Zurvan-Core/Zurvan) for [گذر](https://github.com/l8PYGIT/gozar), modified 2026-12-23 under AGPL-3.0.
 
+## Worker branch
+
+This branch adds an optional [Cloudflare Worker over WSS](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/worker/README.md). Build both projects from their matching Worker branches. The v0.2.0 release archives do not include this feature. The protected VLESS inbound requires TLS and a separate relay token.
+
 ## Paired release
 
 [Download v0.2.0](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0) for Linux x86_64. Read [setup, recovery and release limits](RELEASE.md) before testing. Use matching panel, agent and core versions. Set `THEHOLE_LEDGER` to enable managed quotas and time-limited permissions. Managed VLESS includes a Linux REALITY worker tested with Xray 26.12.22 over raw TCP. Check the release record for qualification status and field testing limits.
