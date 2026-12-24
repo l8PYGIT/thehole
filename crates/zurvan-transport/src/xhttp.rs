@@ -556,6 +556,7 @@ impl XhttpH2Stream {
             let _ = conn.await;
         });
 
+        let host = xhttp_authority(host);
         let norm_path = if path.starts_with('/') {
             path.to_owned()
         } else {
@@ -722,6 +723,14 @@ impl zurvan_common::ProxyStream for XhttpH2Stream {}
 
 const XHTTP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
+fn xhttp_authority(host: &str) -> std::borrow::Cow<'_, str> {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        std::borrow::Cow::Owned(format!("[{host}]"))
+    } else {
+        std::borrow::Cow::Borrowed(host)
+    }
+}
+
 fn normalize_xhttp_path(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -824,6 +833,7 @@ impl XhttpPacketUpStream {
         max_each_post_bytes: usize,
     ) -> Result<Self> {
         let session_id = generate_session_uuid();
+        let download_host = xhttp_authority(download_host);
         let dl_base = normalize_xhttp_path(download_path);
         let up_base = normalize_xhttp_path(upload_path);
         let dl_uri = format!("https://{download_host}{dl_base}/{session_id}");
@@ -855,7 +865,7 @@ impl XhttpPacketUpStream {
         let (upload_tx, mut upload_rx) = mpsc::channel::<Bytes>(64);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
-        let up_host = upload_host.to_owned();
+        let up_host = xhttp_authority(upload_host).into_owned();
         tokio::spawn(async move {
             let mut seq: u64 = 0;
             loop {
@@ -1008,6 +1018,7 @@ impl XhttpH2Stream {
         padding: &AdaptivePaddingProfile,
     ) -> Result<Self> {
         let session_id = generate_session_uuid();
+        let download_host = xhttp_authority(download_host);
         let dl_base = normalize_xhttp_path(download_path);
         let up_base = normalize_xhttp_path(upload_path);
 
@@ -1026,6 +1037,7 @@ impl XhttpH2Stream {
             .send_request(dl_req, true)
             .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up dl send: {err}")))?;
 
+        let upload_host = xhttp_authority(upload_host);
         let up_req = http::Request::builder()
             .method("POST")
             .uri(format!("https://{upload_host}{up_base}/{session_id}"))

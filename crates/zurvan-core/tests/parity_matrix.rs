@@ -378,7 +378,13 @@ fn split_uri_preserves_both_endpoints() {
 #[tokio::test]
 async fn split_separate_h2_connections_cross_flow_windows() {
     use zurvan_transport::{XhttpConfig, XhttpSessionRegistry, xhttp::serve_h2};
-    for mode in [XhttpMode::StreamUp, XhttpMode::PacketUp] {
+    for (mode, upload, download) in [
+        (XhttpMode::StreamUp, "up.test", "down.test"),
+        (XhttpMode::PacketUp, "up.test", "down.test"),
+        (XhttpMode::StreamUp, "fd00::1", "down.test"),
+        (XhttpMode::StreamUp, "[fd00::1]", "fd00::2"),
+        (XhttpMode::PacketUp, "fd00::1", "fd00::2"),
+    ] {
         let reg = XhttpSessionRegistry::new(XhttpConfig::default());
         let (up, a) = tokio::io::duplex(8192);
         let (down, b) = tokio::io::duplex(8192);
@@ -397,9 +403,9 @@ async fn split_separate_h2_connections_cross_flow_windows() {
             let mut client = XhttpH2Stream::connect_split_io(
                 up,
                 down,
-                "up.test",
+                upload,
                 "/test",
-                "down.test",
+                download,
                 "/test",
                 mode,
                 &AdaptivePaddingProfile::default(),
