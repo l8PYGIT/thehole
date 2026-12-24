@@ -102,7 +102,55 @@ fn validate_inbound_settings(
     issues: &mut Vec<ValidationIssue>,
 ) {
     match settings {
-        InboundSettings::Vless { users, tls, .. } => {
+        InboundSettings::Vless {
+            users,
+            tls,
+            transport,
+            ..
+        } => {
+            if let Some(crate::TransportConfig::XhttpPair {
+                path,
+                role,
+                token,
+                peer,
+            }) = transport
+            {
+                let allowed = match (role.as_str(), peer.as_deref()) {
+                    ("upload", None) => true,
+                    ("download", Some(peer)) => {
+                        validate_opt_tls_client(prefix, Some(&peer.tls), issues);
+                        users.is_empty()
+                            && peer
+                                .server
+                                .parse::<IpAddr>()
+                                .is_ok_and(|ip| !ip.is_multicast() && !ip.is_unspecified())
+                            && peer.server_port > 0
+                            && peer.tls.enabled
+                            && !peer.tls.insecure
+                            && peer.tls.server_name.as_deref().is_some_and(|s| {
+                                !s.is_empty()
+                                    && s.bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+                            })
+                    }
+                    _ => false,
+                };
+                if !allowed
+                    || !tls.as_ref().is_some_and(|t| t.enabled)
+                    || !path.starts_with('/')
+                    || !path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+                    || token.len() != 64
+                    || !token.expose().bytes().all(|c| c.is_ascii_hexdigit())
+                    || token.expose().bytes().all(|c| c == b'0')
+                {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.transport"),
+                        "invalid XHTTP pair role, credentials or protected endpoint",
+                    ));
+                }
+            }
             for (u_idx, user) in users.iter().enumerate() {
                 validate_uuid(
                     &format!("{prefix}.users[{u_idx}].uuid"),

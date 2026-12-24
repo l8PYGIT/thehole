@@ -212,7 +212,9 @@ impl VlessOutbound {
         Ok(self)
     }
 
-    async fn connect_endpoint(&self) -> Result<(BoxedStream, Option<TlsDirectBypass>, Duration)> {
+    pub(super) async fn connect_endpoint(
+        &self,
+    ) -> Result<(BoxedStream, Option<TlsDirectBypass>, Duration)> {
         let timing_on = tracing::enabled!(tracing::Level::DEBUG);
         let t0 = timing_on.then(std::time::Instant::now);
         let tcp = crate::dial_tcp_or_detour(

@@ -6,6 +6,8 @@ use tracing::debug;
 use zurvan_common::{BoxFuture, BoxedStream, Inbound, Network, Result, SessionMeta, ZurvanError};
 use zurvan_net::{TcpListenerFactory, TcpListenerOptions};
 use zurvan_tls::{RealityAcceptOutcome, RealityServer, TlsServer};
+use zurvan_transport::xhttp::XhttpPair;
+use super::{VlessOutbound, VlessOutboundConfig, VlessSecurity};
 
 use crate::inbound::SessionHandler;
 use crate::server_transport::{
@@ -43,6 +45,7 @@ pub struct VlessInbound {
     finalmask_steps: Vec<zurvan_transport::TcpFinalmaskStep>,
     handler: Arc<dyn SessionHandler>,
     listener_options: TcpListenerOptions,
+    pair: Option<XhttpPair>,
 }
 
 impl std::fmt::Debug for VlessInbound {
@@ -69,6 +72,7 @@ impl VlessInbound {
             users: Arc::new(users),
             security: Arc::new(security),
             transport: ServerTransport::Raw,
+            pair: None,
             decryption: None,
             finalmask_steps: Vec::new(),
             handler,
@@ -98,6 +102,48 @@ impl VlessInbound {
     pub fn with_listener_options(mut self, options: TcpListenerOptions) -> Self {
         self.listener_options = options;
         self
+    }
+
+    pub fn with_pair(
+        mut self,
+        role: &str,
+        token: &str,
+        peer: Option<VlessOutboundConfig>,
+    ) -> Result<Self> {
+        let invalid = || ZurvanError::Protocol("invalid XHTTP pair".into());
+        if matches!(self.security.as_ref(), VlessServerSecurity::None)
+            || token.len() != 64
+            || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        let mut credential = http::HeaderValue::from_str(token).map_err(|_| invalid())?;
+        credential.set_sensitive(true);
+        self.pair = Some(match (role, peer) {
+            ("upload", None) => XhttpPair::Upload(credential),
+            ("download", Some(cfg)) => {
+                let host = match &cfg.security {
+                    VlessSecurity::Tls {
+                        server_name,
+                        insecure: false,
+                        ..
+                    }
+                    | VlessSecurity::Reality { server_name, .. } => server_name.clone(),
+                    _ => return Err(invalid()),
+                };
+                let upstream = Arc::new(VlessOutbound::new(cfg)?);
+                XhttpPair::Download {
+                    credential,
+                    host,
+                    dial: Arc::new(move || {
+                        let upstream = upstream.clone();
+                        Box::pin(async move { Ok(upstream.connect_endpoint().await?.0) })
+                    }),
+                }
+            }
+            _ => return Err(invalid()),
+        });
+        Ok(self)
     }
 
     pub fn users_handle(&self) -> Arc<VlessUserTable> {
@@ -146,6 +192,7 @@ impl VlessInbound {
                     let decryption = self.decryption.clone();
                     let finalmask_steps = self.finalmask_steps.clone();
                     let handler = Arc::clone(&self.handler);
+                    let pair = self.pair.clone();
                     let xhttp_reg = Arc::clone(&xhttp_registry);
                     let conn_cancel = cancel.child_token();
 
@@ -160,6 +207,7 @@ impl VlessInbound {
                             decryption,
                             finalmask_steps,
                             xhttp_reg,
+                            pair,
                             handler,
                             conn_cancel,
                         )
@@ -186,6 +234,7 @@ async fn serve_vless_connection(
     decryption: Option<Arc<XrayVlessDecConfig>>,
     finalmask_steps: Vec<zurvan_transport::TcpFinalmaskStep>,
     xhttp_registry: Arc<zurvan_transport::XhttpSessionRegistry>,
+    pair: Option<XhttpPair>,
     handler: Arc<dyn SessionHandler>,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -214,10 +263,11 @@ async fn serve_vless_connection(
     };
     if let ServerTransport::Xhttp { ref path } = transport {
         let stop = cancel.clone();
-        let driver = zurvan_transport::xhttp::serve_h2(
+        let driver = zurvan_transport::xhttp::serve_paired_h2(
             stream,
             path,
             xhttp_registry,
+            pair,
             move |sub_stream| {
                 let tag = tag.clone();
                 let users = users.clone();

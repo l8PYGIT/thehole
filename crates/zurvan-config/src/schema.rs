@@ -1060,8 +1060,22 @@ pub struct XhttpDownloadSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XhttpPeer {
+    pub server: String,
+    pub server_port: u16,
+    pub tls: TlsClientConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum TransportConfig {
+    XhttpPair {
+        path: String,
+        role: String,
+        token: SecretString,
+        peer: Option<Box<XhttpPeer>>,
+    },
     Xhttp {
         #[serde(default)]
         path: Option<String>,

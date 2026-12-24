@@ -1447,6 +1447,9 @@ fn spawn_live_inbound(
             let table = vless_table(users)?;
             let security = build_vless_server_security(tls.as_ref())?;
             let srv_transport = match transport.as_ref() {
+                Some(TransportConfig::XhttpPair { path, .. }) => {
+                    ServerTransport::Xhttp { path: path.clone() }
+                }
                 Some(TransportConfig::WorkerWs { path, .. }) => worker_transport(
                     path,
                     matches!(security, VlessServerSecurity::Tls(_)),
@@ -1499,6 +1502,32 @@ fn spawn_live_inbound(
                 .with_decryption(dec_cfg)
                 .with_finalmask(fm_steps)
                 .with_listener_options(lopts);
+            let ib = if let Some(TransportConfig::XhttpPair {
+                role,
+                token,
+                peer,
+                path,
+            }) = transport
+            {
+                let endpoint = peer.as_ref().map(|p| VlessOutboundConfig {
+                    tag: tag.clone(),
+                    server: p.server.clone(),
+                    server_port: p.server_port,
+                    uuid: [0; 16],
+                    flow: None,
+                    encryption: None,
+                    security: security_for(Some(&p.tls), &p.server),
+                    transport: VlessTransport::Xhttp {
+                        path: path.clone(),
+                        host: p.tls.server_name.clone(),
+                        mode: None,
+                    },
+                    connect_timeout: Duration::from_secs(5),
+                });
+                ib.with_pair(role, token.expose(), endpoint)?
+            } else {
+                ib
+            };
             let users = ib.users_handle();
             let serve = ib.bind(run_cancel)?;
             live_users.insert(tag.clone(), LiveInboundUsers::Vless(users));
@@ -1531,8 +1560,10 @@ fn spawn_live_inbound(
             }
             let tls_srv = build_tls_server_opt(tls.as_ref())?;
             let srv_transport = match transport.as_ref() {
-                Some(TransportConfig::WorkerWs { .. }) => {
-                    return Err(ZurvanError::Protocol("worker-ws requires VLESS".into()));
+                Some(TransportConfig::WorkerWs { .. } | TransportConfig::XhttpPair { .. }) => {
+                    return Err(ZurvanError::Protocol(
+                        "protected relay transport requires VLESS".into(),
+                    ));
                 }
                 Some(TransportConfig::Ws { path, .. }) => ServerTransport::WebSocket {
                     path: path.clone().unwrap_or_else(|| "/".to_owned()),
@@ -2107,6 +2138,33 @@ fn worker_transport(path: &str, tls: bool, token: Option<&str>) -> Result<Server
     })
 }
 
+fn security_for(tls: Option<&zurvan_config::TlsClientConfig>, server: &str) -> VlessSecurity {
+    match tls {
+        Some(t) if t.enabled => {
+            if let Some(r) = &t.reality
+                && r.enabled
+            {
+                VlessSecurity::Reality {
+                    server_name: t.server_name.clone().unwrap_or_else(|| server.to_owned()),
+                    public_key_b64: r.public_key.clone(),
+                    short_id_hex: r
+                        .short_id
+                        .as_ref()
+                        .map(|s| s.expose().to_owned())
+                        .unwrap_or_default(),
+                }
+            } else {
+                VlessSecurity::Tls {
+                    server_name: t.server_name.clone().unwrap_or_else(|| server.to_owned()),
+                    alpn: t.alpn.clone(),
+                    insecure: t.insecure,
+                }
+            }
+        }
+        _ => VlessSecurity::None,
+    }
+}
+
 fn build_vless_server_security(tls: Option<&TlsServerConfig>) -> Result<VlessServerSecurity> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -2391,41 +2449,12 @@ fn build_outbounds_full_with_statuses(
                 let parsed_uuid = uuid::Uuid::parse_str(uuid.expose()).map_err(|e| {
                     ZurvanError::Other(format!("invalid VLESS UUID in '{}': {e}", ob.tag))
                 })?;
-                let security_for =
-                    |tls: Option<&zurvan_config::TlsClientConfig>, server: &str| match tls {
-                        Some(t) if t.enabled => {
-                            if let Some(r) = &t.reality
-                                && r.enabled
-                            {
-                                VlessSecurity::Reality {
-                                    server_name: t
-                                        .server_name
-                                        .clone()
-                                        .unwrap_or_else(|| server.to_owned()),
-                                    public_key_b64: r.public_key.clone(),
-                                    short_id_hex: r
-                                        .short_id
-                                        .as_ref()
-                                        .map(|s| s.expose().to_owned())
-                                        .unwrap_or_default(),
-                                }
-                            } else {
-                                VlessSecurity::Tls {
-                                    server_name: t
-                                        .server_name
-                                        .clone()
-                                        .unwrap_or_else(|| server.to_owned()),
-                                    alpn: t.alpn.clone(),
-                                    insecure: t.insecure,
-                                }
-                            }
-                        }
-                        _ => VlessSecurity::None,
-                    };
                 let security = security_for(tls.as_ref(), server);
                 let tr = match transport {
-                    Some(TransportConfig::WorkerWs { .. }) => {
-                        return Err(ZurvanError::Protocol("worker-ws is inbound only".into()));
+                    Some(TransportConfig::WorkerWs { .. } | TransportConfig::XhttpPair { .. }) => {
+                        return Err(ZurvanError::Protocol(
+                            "protected relay transport is inbound only".into(),
+                        ));
                     }
                     Some(TransportConfig::Ws { path, host, .. }) => VlessTransport::Ws {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
@@ -2564,8 +2593,10 @@ fn build_outbounds_full_with_statuses(
                     _ => VlessSecurity::None,
                 };
                 let tr = match transport {
-                    Some(TransportConfig::WorkerWs { .. }) => {
-                        return Err(ZurvanError::Protocol("worker-ws is inbound only".into()));
+                    Some(TransportConfig::WorkerWs { .. } | TransportConfig::XhttpPair { .. }) => {
+                        return Err(ZurvanError::Protocol(
+                            "protected relay transport is inbound only".into(),
+                        ));
                     }
                     Some(TransportConfig::Ws { path, host, .. }) => VlessTransport::Ws {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
@@ -2773,8 +2804,10 @@ fn build_outbounds_full_with_statuses(
                     },
                 };
                 let tr = match transport {
-                    Some(TransportConfig::WorkerWs { .. }) => {
-                        return Err(ZurvanError::Protocol("worker-ws is inbound only".into()));
+                    Some(TransportConfig::WorkerWs { .. } | TransportConfig::XhttpPair { .. }) => {
+                        return Err(ZurvanError::Protocol(
+                            "protected relay transport is inbound only".into(),
+                        ));
                     }
                     Some(TransportConfig::Ws { path, host, .. }) => VlessTransport::Ws {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),

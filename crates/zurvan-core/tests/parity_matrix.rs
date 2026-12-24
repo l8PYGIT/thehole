@@ -432,3 +432,49 @@ async fn split_separate_h2_connections_cross_flow_windows() {
         .unwrap();
     }
 }
+
+#[test]
+fn paired_download_requires_authenticated_peer_and_no_local_users() {
+    let source = r#"
+[[inbounds]]
+tag = "edge"
+type = "vless"
+listen = "127.0.0.2"
+listen_port = 8443
+users = []
+[inbounds.tls]
+enabled = true
+certificate_path = "server.pem"
+key_path = "server.key"
+[inbounds.transport]
+type = "xhttp-pair"
+role = "download"
+path = "/split"
+token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+[inbounds.transport.peer]
+server = "127.0.0.1"
+server_port = 8443
+[inbounds.transport.peer.tls]
+enabled = true
+server_name = "example.test"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+[route]
+final = "direct"
+"#;
+    let check = |s: &str| zurvan_config::load_from_str(s, Some(zurvan_config::ConfigFormat::Toml));
+    check(source).unwrap();
+    for invalid in [
+        source.replace("enabled = true", "enabled = false"),
+        source.replace("server_name =", "insecure = true\nserver_name ="),
+        source.replace("download", "upload"),
+        source.replace("abcdef0123456789", "a"),
+        source.replace(
+            "users = []",
+            r#"users = [{name="a",uuid="2605de23-f780-43cf-b64b-df652de22fd4"}]"#,
+        ),
+    ] {
+        assert!(check(&invalid).is_err());
+    }
+}

@@ -71,6 +71,7 @@ fn push_tls_query(tls: &TlsClientConfig, q: &mut Vec<String>, include_security: 
 
 fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
     match transport {
+        TransportConfig::XhttpPair { .. } => {}
         TransportConfig::WorkerWs { path, host } => {
             q.push("type=ws".to_owned());
             q.push(format!("path={}", percent_encode(path)));

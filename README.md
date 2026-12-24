@@ -12,7 +12,7 @@ This branch adds an optional [Cloudflare Worker over WSS](https://github.com/l8P
 
 ## XHTTP Split-IP
 
-VLESS clients can set `transport.download_settings.server` to a second address for HTTP/2 downloads. The main server receives uploads. Use `stream-up` or `packet-up`. Both connections must reach the same inbound in one process. Route both IPs to that listener and keep the path, port and server identity consistent. Managed profiles are described in the [Gozar guide](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/docs/split-ip.md).
+VLESS clients can set `transport.download_settings.server` to a second address for HTTP/2 downloads. The main server receives uploads. Use `stream-up` or `packet-up`. For one server, route both IPs to the same XHTTP listener. For two servers, use Gozar's managed `xhttp-pair` transport. The upload core owns the VLESS session, destination socket and usage ledger. The download core accepts client GET streams and opens an authenticated HTTP/2 link to the upload listener using verified TLS or REALITY. This requires connectivity from download to upload. Keep the port and path consistent across both nodes. The download core needs no VLESS user roster. Protect the generated node configurations and pair token like private keys. Managed profiles are described in the [Gozar guide](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/docs/split-ip.md).
 
 For a private TLS test CA, set `THEHOLE_EXTRA_CA_FILE` only on the test client process to a trusted PEM file. This extends trust for VLESS TLS connections in that process. Keep certificate verification enabled.
 

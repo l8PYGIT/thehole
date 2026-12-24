@@ -1309,10 +1309,130 @@ fn reject(mut response: h2::server::SendResponse<Bytes>, status: u16) {
     }
 }
 
+type PeerDial = Arc<
+    dyn Fn() -> zurvan_common::BoxFuture<'static, Result<zurvan_common::BoxedStream>> + Send + Sync,
+>;
+
+#[derive(Clone)]
+pub enum XhttpPair {
+    Upload(http::HeaderValue),
+    Download {
+        credential: http::HeaderValue,
+        host: String,
+        dial: PeerDial,
+    },
+}
+
+impl std::fmt::Debug for XhttpPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Upload(_) => "Upload",
+            Self::Download { .. } => "Download",
+        })
+    }
+}
+
+const PEER_HEADER: &str = "x-thehole-pair";
+
+struct DownloadLink {
+    client: tokio::sync::OnceCell<h2::client::SendRequest<Bytes>>,
+    disconnected: CancellationToken,
+}
+
+impl DownloadLink {
+    async fn get(
+        &self,
+        dial: PeerDial,
+        request: http::Request<()>,
+    ) -> Result<http::Response<h2::RecvStream>> {
+        let client = self
+            .client
+            .get_or_try_init(|| async {
+                let io = dial().await?;
+                let (sender, connection) = h2::client::handshake(io)
+                    .await
+                    .map_err(|e| ZurvanError::Protocol(e.to_string()))?;
+                let disconnected = self.disconnected.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        ()=disconnected.cancelled()=>{},
+                        _=connection=>disconnected.cancel()
+                    }
+                });
+                Ok::<_, ZurvanError>(sender)
+            })
+            .await?;
+        let failed = |_: h2::Error| ZurvanError::Closed("XHTTP peer unavailable");
+        let mut sender = client.clone().ready().await.map_err(failed)?;
+        let (response, _) = sender.send_request(request, true).map_err(failed)?;
+        response.await.map_err(failed)
+    }
+}
+
+async fn forward_download(
+    link: Arc<DownloadLink>,
+    dial: PeerDial,
+    request: http::Request<()>,
+    mut respond: h2::server::SendResponse<Bytes>,
+) {
+    let result = tokio::select! {
+        _=std::future::poll_fn(|cx|respond.poll_reset(cx))=>return,
+        res=tokio::time::timeout(Duration::from_secs(7),link.get(dial,request))=>res
+    };
+    let Ok(Ok(response)) = result else {
+        reject(respond, 502);
+        return;
+    };
+    if response.status() != http::StatusCode::OK {
+        reject(respond, response.status().as_u16());
+        return;
+    }
+    let (headers, mut body) = response.into_parts();
+    let Ok(mut send) = respond.send_response(http::Response::from_parts(headers, ()), false) else {
+        return;
+    };
+    loop {
+        let data = tokio::select! {
+            _=std::future::poll_fn(|cx|send.poll_reset(cx))=>return,
+            data=body.data()=>data
+        };
+        match data {
+            None => {
+                let _ = send.send_data(Bytes::new(), true);
+                return;
+            }
+            Some(Err(_)) => {
+                send.send_reset(h2::Reason::CANCEL);
+                return;
+            }
+            Some(Ok(chunk)) => {
+                let len = chunk.len();
+                if send_h2_data_with_flow_control(&mut send, chunk, false)
+                    .await
+                    .is_err()
+                    || body.flow_control().release_capacity(len).is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 pub async fn serve_h2<S: zurvan_common::ProxyStream>(
     io: S,
     path: &str,
     registry: Arc<XhttpSessionRegistry>,
+    dispatch: impl FnMut(zurvan_common::BoxedStream) + Send,
+) -> Result<()> {
+    serve_paired_h2(io, path, registry, None, dispatch).await
+}
+
+pub async fn serve_paired_h2<S: zurvan_common::ProxyStream>(
+    io: S,
+    path: &str,
+    registry: Arc<XhttpSessionRegistry>,
+    pair: Option<XhttpPair>,
     mut dispatch: impl FnMut(zurvan_common::BoxedStream) + Send,
 ) -> Result<()> {
     let mut server = h2::server::Builder::new()
@@ -1321,7 +1441,19 @@ pub async fn serve_h2<S: zurvan_common::ProxyStream>(
         .await
         .map_err(|err| ZurvanError::Protocol(format!("xhttp handshake: {err}")))?;
     let base = normalize_xhttp_path(path);
-    while let Some(next) = server.accept().await {
+    let disconnected = CancellationToken::new();
+    let _guard = disconnected.clone().drop_guard();
+    let link = Arc::new(DownloadLink {
+        client: tokio::sync::OnceCell::new(),
+        disconnected: disconnected.clone(),
+    });
+    let mut relays = tokio::task::JoinSet::new();
+    loop {
+        let next = tokio::select! {
+            ()=disconnected.cancelled()=>break,
+            Some(_)=relays.join_next(),if !relays.is_empty()=>continue,
+            next=server.accept()=>match next {Some(next)=>next,None=>break},
+        };
         let (req, mut respond) =
             next.map_err(|err| ZurvanError::Protocol(format!("xhttp accept: {err}")))?;
         let Some(rest) = req
@@ -1342,6 +1474,10 @@ pub async fn serve_h2<S: zurvan_common::ProxyStream>(
                 .body(())
                 .map_err(|e| ZurvanError::Protocol(e.to_string()))
         };
+        if pair.is_some() && suffix.is_empty() {
+            reject(respond, 405);
+            continue;
+        }
         if suffix.is_empty() && req.method() == http::Method::POST {
             if let Ok(send) = respond.send_response(ok()?, false) {
                 dispatch(Box::new(XhttpH2Stream {
@@ -1372,6 +1508,47 @@ pub async fn serve_h2<S: zurvan_common::ProxyStream>(
             continue;
         }
         let id = id.to_owned();
+        if let Some(XhttpPair::Download {
+            credential,
+            host,
+            dial,
+        }) = &pair
+        {
+            if req.method() != http::Method::GET
+                || seq.is_some()
+                || req.headers().contains_key(PEER_HEADER)
+            {
+                reject(respond, 405);
+                continue;
+            }
+            let Ok(forward) = http::Request::builder()
+                .method("GET")
+                .uri(format!("https://{host}{base}/{id}"))
+                .header(PEER_HEADER, credential.clone())
+                .body(())
+            else {
+                reject(respond, 400);
+                continue;
+            };
+            relays.spawn(forward_download(
+                link.clone(),
+                dial.clone(),
+                forward,
+                respond,
+            ));
+            continue;
+        }
+        if let Some(XhttpPair::Upload(expected)) = &pair {
+            use subtle::ConstantTimeEq;
+            let supplied = req.headers().get(PEER_HEADER);
+            if (req.method() == http::Method::GET
+                && !supplied.is_some_and(|v| bool::from(v.as_bytes().ct_eq(expected.as_bytes()))))
+                || (req.method() != http::Method::GET && supplied.is_some())
+            {
+                reject(respond, 403);
+                continue;
+            }
+        }
         if req.method() == http::Method::GET && seq.is_none() {
             let cancel = CancellationToken::new();
             let Ok((session, uplink_rx, _)) = registry.create_session(id.clone(), &cancel) else {
@@ -1518,5 +1695,76 @@ fn handle_post(
             let _ = target_sess.uplink_tx.send(Bytes::new()).await;
             let _ = response.send_data(Bytes::new(), true);
         });
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pair_denies_wrong_peer_duplicate_download_and_wrong_leg() {
+        let reg = XhttpSessionRegistry::new(XhttpConfig::default());
+        let (client, server) = tokio::io::duplex(8192);
+        let (tx, mut rx) = mpsc::channel(1);
+        let credential = http::HeaderValue::from_static("test-pair");
+        let upload = Some(XhttpPair::Upload(credential.clone()));
+        let owner = tokio::spawn(serve_paired_h2(
+            server,
+            "/pair",
+            reg.clone(),
+            upload,
+            move |io| {
+                tx.try_send(io).unwrap();
+            },
+        ));
+        let client = h2_client_handshake(client).await.unwrap();
+        let request = |method: &'static str, path: &'static str, key: Option<http::HeaderValue>| {
+            let client = client.clone();
+            async move {
+                let mut builder = http::Request::builder()
+                    .method(method)
+                    .uri(format!("https://owner{path}"));
+                if let Some(key) = key {
+                    builder = builder.header(PEER_HEADER, key);
+                }
+                let (response, _) = client
+                    .ready()
+                    .await
+                    .unwrap()
+                    .send_request(builder.body(()).unwrap(), true)
+                    .unwrap();
+                response.await.unwrap()
+            }
+        };
+        assert_eq!(request("GET", "/pair/s", None).await.status(), 403);
+        assert_eq!(
+            request(
+                "GET",
+                "/pair/s",
+                Some(http::HeaderValue::from_static("bad-token"))
+            )
+            .await
+            .status(),
+            403
+        );
+        assert_eq!(request("POST", "/pair", None).await.status(), 405);
+        assert_eq!(
+            request("POST", "/pair/s", Some(credential.clone()))
+                .await
+                .status(),
+            403
+        );
+        assert!(reg.is_empty());
+        let valid = request("GET", "/pair/s", Some(credential.clone())).await;
+        assert_eq!(valid.status(), 200);
+        let stream = rx.recv().await.unwrap();
+        assert_eq!(
+            request("GET", "/pair/s", Some(credential)).await.status(),
+            409
+        );
+        drop(stream);
+        assert!(reg.is_empty());
+        owner.abort();
     }
 }
