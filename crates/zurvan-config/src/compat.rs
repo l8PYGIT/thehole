@@ -1038,7 +1038,7 @@ fn parse_xray_tls(stream: Option<&Value>) -> Option<TlsClientConfig> {
                 reality: Some(RealityClientConfig {
                     enabled: true,
                     public_key: r
-                        .and_then(|v| v.get("publicKey"))
+                        .and_then(|v| v.get("publicKey").or_else(|| v.get("password")))
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),

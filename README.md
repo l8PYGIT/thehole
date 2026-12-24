@@ -10,6 +10,12 @@ See [the isolated vpnforgods stack guide](RUSTOPS.md) for image builds, private 
 
 This branch adds an optional [Cloudflare Worker over WSS](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/worker/README.md). Build both projects from their matching Worker branches. The v0.2.0 release archives do not include this feature. The protected VLESS inbound requires TLS and a separate relay token.
 
+## XHTTP Split-IP
+
+VLESS clients can set `transport.download_settings.server` to a second address for HTTP/2 downloads. The main server receives uploads. Use `stream-up` or `packet-up`. Both connections must reach the same inbound in one process. Route both IPs to that listener and keep the path, port and server identity consistent. Managed profiles are described in the [Gozar guide](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/docs/split-ip.md).
+
+For a private TLS test CA, set `THEHOLE_EXTRA_CA_FILE` only on the test client process to a trusted PEM file. This extends trust for VLESS TLS connections in that process. Keep certificate verification enabled.
+
 ## Paired release
 
 [Download v0.2.0](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0) for Linux x86_64. Read [setup, recovery and release limits](RELEASE.md) before testing. Use matching panel, agent and core versions. Set `THEHOLE_LEDGER` to enable managed quotas and time-limited permissions. Managed VLESS includes a Linux REALITY worker tested with Xray 26.12.22 over raw TCP. Check the release record for qualification status and field testing limits.

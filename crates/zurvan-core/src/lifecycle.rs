@@ -2391,36 +2391,38 @@ fn build_outbounds_full_with_statuses(
                 let parsed_uuid = uuid::Uuid::parse_str(uuid.expose()).map_err(|e| {
                     ZurvanError::Other(format!("invalid VLESS UUID in '{}': {e}", ob.tag))
                 })?;
-                let security = match tls {
-                    Some(t) if t.enabled => {
-                        if let Some(r) = &t.reality
-                            && r.enabled
-                        {
-                            VlessSecurity::Reality {
-                                server_name: t
-                                    .server_name
-                                    .clone()
-                                    .unwrap_or_else(|| server.clone()),
-                                public_key_b64: r.public_key.clone(),
-                                short_id_hex: r
-                                    .short_id
-                                    .as_ref()
-                                    .map(|s| s.expose().to_owned())
-                                    .unwrap_or_default(),
-                            }
-                        } else {
-                            VlessSecurity::Tls {
-                                server_name: t
-                                    .server_name
-                                    .clone()
-                                    .unwrap_or_else(|| server.clone()),
-                                alpn: t.alpn.clone(),
-                                insecure: t.insecure,
+                let security_for =
+                    |tls: Option<&zurvan_config::TlsClientConfig>, server: &str| match tls {
+                        Some(t) if t.enabled => {
+                            if let Some(r) = &t.reality
+                                && r.enabled
+                            {
+                                VlessSecurity::Reality {
+                                    server_name: t
+                                        .server_name
+                                        .clone()
+                                        .unwrap_or_else(|| server.to_owned()),
+                                    public_key_b64: r.public_key.clone(),
+                                    short_id_hex: r
+                                        .short_id
+                                        .as_ref()
+                                        .map(|s| s.expose().to_owned())
+                                        .unwrap_or_default(),
+                                }
+                            } else {
+                                VlessSecurity::Tls {
+                                    server_name: t
+                                        .server_name
+                                        .clone()
+                                        .unwrap_or_else(|| server.to_owned()),
+                                    alpn: t.alpn.clone(),
+                                    insecure: t.insecure,
+                                }
                             }
                         }
-                    }
-                    _ => VlessSecurity::None,
-                };
+                        _ => VlessSecurity::None,
+                    };
+                let security = security_for(tls.as_ref(), server);
                 let tr = match transport {
                     Some(TransportConfig::WorkerWs { .. }) => {
                         return Err(ZurvanError::Protocol("worker-ws is inbound only".into()));
@@ -2465,7 +2467,7 @@ fn build_outbounds_full_with_statuses(
                     }
                     None => VlessTransport::Raw,
                 };
-                let mut vless_ob = VlessOutbound::new(VlessOutboundConfig {
+                let outbound = VlessOutboundConfig {
                     tag: ob.tag.clone(),
                     server: server.clone(),
                     server_port: *server_port,
@@ -2475,7 +2477,63 @@ fn build_outbounds_full_with_statuses(
                     security,
                     transport: tr,
                     connect_timeout: Duration::from_secs(10),
-                })?;
+                };
+                let mut vless_ob = VlessOutbound::new(outbound.clone())?;
+                if let Some(TransportConfig::Xhttp {
+                    download_settings,
+                    sc_max_each_post_bytes,
+                    path,
+                    mode,
+                    ..
+                }) = transport
+                {
+                    let mut download = None;
+                    if let Some(dl) = download_settings {
+                        let address = dl
+                            .server
+                            .as_ref()
+                            .filter(|v| !v.trim().is_empty())
+                            .ok_or_else(|| {
+                                ZurvanError::Protocol("XHTTP download address required".into())
+                            })?;
+                        let port = dl.server_port.unwrap_or(*server_port);
+                        if port == 0
+                            || !matches!(
+                                mode.as_deref(),
+                                None | Some("auto" | "stream-up" | "packet-up")
+                            )
+                            || flow
+                                .as_deref()
+                                .is_some_and(|v| !v.is_empty() && v != "none")
+                        {
+                            return Err(ZurvanError::Protocol(
+                                "incompatible split XHTTP settings".into(),
+                            ));
+                        }
+                        let security = security_for(dl.tls.as_ref().or(tls.as_ref()), address);
+                        if matches!(security, VlessSecurity::None)
+                            && !matches!(outbound.security, VlessSecurity::None)
+                        {
+                            return Err(ZurvanError::Protocol("insecure XHTTP download".into()));
+                        }
+                        download = Some(VlessOutboundConfig {
+                            server: address.clone(),
+                            server_port: port,
+                            security,
+                            transport: VlessTransport::Xhttp {
+                                path: dl
+                                    .path
+                                    .clone()
+                                    .or_else(|| path.clone())
+                                    .unwrap_or_else(|| "/".into()),
+                                host: dl.host.clone(),
+                                mode: dl.mode.clone(),
+                            },
+                            ..outbound
+                        });
+                    }
+                    vless_ob = vless_ob.with_xhttp(download, *sc_max_each_post_bytes)?;
+                }
                 if let Some(detour_tag) = &ob.detour {
                     let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
                         outbounds: Arc::clone(&mgr),

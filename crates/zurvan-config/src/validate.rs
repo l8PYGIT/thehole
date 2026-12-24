@@ -568,6 +568,43 @@ fn validate_outbound_settings(
     settings: &OutboundSettings,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    if let OutboundSettings::Vless {
+        server_port,
+        tls,
+        flow,
+        transport:
+            Some(crate::schema::TransportConfig::Xhttp {
+                download_settings: Some(dl),
+                mode,
+                ..
+            }),
+        ..
+    } = settings
+    {
+        let key = format!("{prefix}.transport.download_settings");
+        validate_remote_endpoint(
+            &key,
+            dl.server.as_deref().unwrap_or_default(),
+            dl.server_port.unwrap_or(*server_port),
+            issues,
+        );
+        validate_opt_tls_client(&key, dl.tls.as_ref(), issues);
+        if !matches!(
+            mode.as_deref(),
+            None | Some("auto" | "stream-up" | "packet-up")
+        ) || flow
+            .as_deref()
+            .is_some_and(|v| !v.is_empty() && v != "none")
+            || dl.tls.as_ref().is_some_and(|t| {
+                t.insecure || (!t.enabled && tls.as_ref().is_some_and(|up| up.enabled))
+            })
+        {
+            issues.push(ValidationIssue::new(
+                key,
+                "invalid XHTTP split mode, flow or download security",
+            ));
+        }
+    }
     match settings {
         OutboundSettings::Vless {
             server,

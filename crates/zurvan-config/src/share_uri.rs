@@ -115,6 +115,8 @@ fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
             path,
             host,
             mode,
+            download_settings,
+            sc_max_each_post_bytes,
             ..
         } => {
             q.push("type=xhttp".to_owned());
@@ -126,6 +128,26 @@ fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
             }
             if let Some(m) = mode {
                 q.push(format!("mode={}", percent_encode(m)));
+            }
+            if let Some(dl) = download_settings {
+                use serde_json::json;
+                let mut d = json!({"network":"xhttp","address":dl.server,"port":dl.server_port,
+                    "xhttpSettings":{"host":dl.host,"path":dl.path,"mode":dl.mode}});
+                if let Some(tls) = dl.tls.as_ref().filter(|t| t.enabled) {
+                    if let Some(r) = tls.reality.as_ref().filter(|r| r.enabled) {
+                        d["security"] = json!("reality");
+                        d["realitySettings"] = json!({"serverName":tls.server_name,"fingerprint":tls.fingerprint,
+                            "publicKey":r.public_key,"shortId":r.short_id.as_ref().map(|v|v.expose())});
+                    } else {
+                        d["security"] = json!("tls");
+                        d["tlsSettings"] = json!({"serverName":tls.server_name,"fingerprint":tls.fingerprint,"alpn":tls.alpn,"allowInsecure":tls.insecure});
+                    }
+                }
+                let mut extra = json!({"downloadSettings":d});
+                if let Some(n) = sc_max_each_post_bytes {
+                    extra["scMaxEachPostBytes"] = json!(n);
+                }
+                q.push(format!("extra={}", percent_encode(&extra.to_string())));
             }
         }
         TransportConfig::TcpHttp { path, host } => {
@@ -343,6 +365,24 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
         })
     };
 
+    if matches!(
+        params.get("type").map(String::as_str),
+        Some("xhttp" | "splithttp")
+    ) && let Some(raw) = params.get("extra")
+    {
+        let extra: serde_json::Value =
+            serde_json::from_str(raw).map_err(|_| uri_err("invalid XHTTP extra"))?;
+        if let Some(d) = extra.get("downloadSettings")
+            && (crate::compat::parse_xhttp_download_settings(d).is_none()
+                || d.get("network")
+                    .is_some_and(|v| v != "xhttp" && v != "splithttp")
+                || d.get("port").is_some_and(|v| {
+                    !v.is_null() && !v.as_u64().is_some_and(|n| (1..=65535).contains(&n))
+                }))
+        {
+            return Err(uri_err("invalid XHTTP downloadSettings"));
+        }
+    }
     let build_transport = || -> Option<TransportConfig> {
         match params.get("type").map(String::as_str) {
             Some("xhttp" | "splithttp") => {

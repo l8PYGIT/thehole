@@ -234,7 +234,11 @@ impl UtlsClient {
 
         stream.write_all(&ch_rec).await?;
         stream.flush().await?;
-        tracing::debug!(len = ch_rec.len(), reality = reality.is_some(), "uTLS ClientHello sent");
+        tracing::debug!(
+            len = ch_rec.len(),
+            reality = reality.is_some(),
+            "uTLS ClientHello sent"
+        );
 
         let sh_hs = read_plain_handshake_msg(&mut stream, HS_SERVER_HELLO).await?;
         let sh = parse_server_hello(&sh_hs)?;
@@ -878,6 +882,15 @@ impl<S: ProxyStream> ProxyStream for UtlsClientStream<S> {
     }
 }
 
+fn grease_extensions(first: u8, second: u8) -> (u16, u16) {
+    let a = usize::from(first) % GREASE_TABLE.len();
+    let mut b = usize::from(second) % GREASE_TABLE.len();
+    if a == b {
+        b = (b + 1) % GREASE_TABLE.len();
+    }
+    (GREASE_TABLE[a], GREASE_TABLE[b])
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_client_hello(
     fingerprint: BrowserProfile,
@@ -893,11 +906,7 @@ fn build_client_hello(
     rng.fill_bytes(&mut rand_idx);
 
     let grease_cs = GREASE_TABLE[(rand_idx[0] & 0x0f) as usize];
-    let grease_ext1 = GREASE_TABLE[(rand_idx[1] & 0x0f) as usize];
-    let mut grease_ext2 = GREASE_TABLE[(rand_idx[2] & 0x0f) as usize];
-    if grease_ext2 == grease_ext1 {
-        grease_ext2 = GREASE_TABLE[((rand_idx[2] + 1) & 0x0f) as usize];
-    }
+    let (grease_ext1, grease_ext2) = grease_extensions(rand_idx[1], rand_idx[2]);
     let grease_grp = GREASE_TABLE[(rand_idx[3] & 0x0f) as usize];
     let grease_ver = GREASE_TABLE[(rand_idx[4] & 0x0f) as usize];
 
@@ -1655,9 +1664,12 @@ fn verify_server_cert_chain(
                 .map_err(|e| ZurvanError::Protocol(format!("failed to add CA cert: {e}")))?;
         }
     }
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
-        .build()
-        .map_err(|e| ZurvanError::Protocol(format!("failed to build WebPkiServerVerifier: {e}")))?;
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+            .build()
+            .map_err(|e| {
+                ZurvanError::Protocol(format!("failed to build WebPkiServerVerifier: {e}"))
+            })?;
     let sni = ServerName::try_from(server_name.to_owned()).map_err(|e| {
         ZurvanError::InvalidAddress(format!("invalid TLS server name '{server_name}': {e}"))
     })?;
@@ -1755,6 +1767,20 @@ mod tests {
         SniCertResolver, TlsServer, TlsServerOptions, generate_self_signed_pem,
         load_certified_key_from_pem,
     };
+
+    #[test]
+    fn grease_extensions_are_distinct_for_every_byte_pair() {
+        for first in 0..=u8::MAX {
+            for second in 0..=u8::MAX {
+                let (a, b) = grease_extensions(first, second);
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(
+            grease_extensions(15, 255),
+            (GREASE_TABLE[15], GREASE_TABLE[0])
+        );
+    }
 
     #[tokio::test]
     async fn utls_chrome_client_completes_tls13_pq_handshake_with_rustls_server() {

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ops::Deref;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -381,6 +381,7 @@ impl XhttpReorderBuffer {
 pub struct XhttpSession {
     pub id: String,
     cancel: CancellationToken,
+    mode: AtomicUsize,
     reorder: Mutex<XhttpReorderBuffer>,
     uplink_tx: mpsc::Sender<Bytes>,
     downlink_tx: mpsc::Sender<Bytes>,
@@ -398,10 +399,8 @@ impl XhttpSession {
             return Err(ZurvanError::Cancelled);
         }
         self.touch();
-        let ready = {
-            let mut guard = self.reorder.lock().await;
-            guard.push(seq, data)?
-        };
+        let mut guard = self.reorder.lock().await;
+        let ready = guard.push(seq, data)?;
         for chunk in ready {
             self.uplink_tx
                 .send(chunk)
@@ -443,6 +442,8 @@ impl XhttpSession {
 pub struct XhttpSessionRegistry {
     config: XhttpConfig,
     sessions: DashMap<String, Arc<XhttpSession>>,
+    arrivals: tokio::sync::Notify,
+    waiting: tokio::sync::Semaphore,
     epoch: Instant,
 }
 
@@ -451,6 +452,8 @@ impl XhttpSessionRegistry {
         Arc::new(Self {
             config,
             sessions: DashMap::new(),
+            arrivals: tokio::sync::Notify::new(),
+            waiting: tokio::sync::Semaphore::new(256),
             epoch: Instant::now(),
         })
     }
@@ -465,11 +468,6 @@ impl XhttpSessionRegistry {
         mpsc::Receiver<Bytes>,
     )> {
         let id = session_id.into();
-        if self.sessions.contains_key(&id) {
-            return Err(ZurvanError::Protocol(format!(
-                "duplicate XHTTP session id '{id}'"
-            )));
-        }
 
         let (uplink_tx, uplink_rx) = mpsc::channel(self.config.max_buffered_packets.max(8));
         let (downlink_tx, downlink_rx) = mpsc::channel(self.config.max_buffered_packets.max(8));
@@ -478,6 +476,7 @@ impl XhttpSessionRegistry {
         let session = Arc::new(XhttpSession {
             id: id.clone(),
             cancel: parent_cancel.child_token(),
+            mode: AtomicUsize::new(0),
             reorder: Mutex::new(XhttpReorderBuffer::new(
                 self.config.max_buffered_packets,
                 self.config.max_buffered_bytes,
@@ -488,7 +487,15 @@ impl XhttpSessionRegistry {
             epoch: self.epoch,
         });
 
-        self.sessions.insert(id, Arc::clone(&session));
+        match self.sessions.entry(id) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                return Err(ZurvanError::Protocol("duplicate XHTTP session".into()));
+            }
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(session.clone());
+            }
+        }
+        self.arrivals.notify_waiters();
         Ok((session, uplink_rx, downlink_rx))
     }
 
@@ -1035,7 +1042,14 @@ impl XhttpH2Stream {
             .send_request(up_req, false)
             .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up up send: {err}")))?;
         tokio::spawn(async move {
-            let _ = up_resp_fut.await;
+            if let Ok(resp) = up_resp_fut.await {
+                let mut body = resp.into_body();
+                while let Some(Ok(chunk)) = body.data().await {
+                    if body.flow_control().release_capacity(chunk.len()).is_err() {
+                        break;
+                    }
+                }
+            }
         });
 
         let dl_resp = dl_resp_fut
@@ -1179,6 +1193,9 @@ impl tokio::io::AsyncRead for XhttpServerSessionStream {
             buf.put_slice(&chunk);
             return std::task::Poll::Ready(Ok(()));
         }
+        if self.send.poll_reset(cx).is_ready() {
+            return std::task::Poll::Ready(Ok(()));
+        }
         match self.uplink_rx.poll_recv(cx) {
             std::task::Poll::Ready(Some(chunk)) => {
                 let take = chunk.len().min(buf.remaining());
@@ -1242,206 +1259,181 @@ impl tokio::io::AsyncWrite for XhttpServerSessionStream {
 
 impl zurvan_common::ProxyStream for XhttpServerSessionStream {}
 
-fn shared_xhttp_registry() -> Arc<XhttpSessionRegistry> {
-    static REGISTRY: OnceLock<Arc<XhttpSessionRegistry>> = OnceLock::new();
-    Arc::clone(REGISTRY.get_or_init(|| XhttpSessionRegistry::new(XhttpConfig::default())))
-}
-
 pub async fn accept_xhttp_h2<S: zurvan_common::ProxyStream>(
     io: S,
     expected_path: &str,
 ) -> Result<zurvan_common::BoxedStream> {
-    accept_xhttp_h2_with_registry(io, expected_path, shared_xhttp_registry()).await
+    accept_xhttp_h2_with_registry(
+        io,
+        expected_path,
+        XhttpSessionRegistry::new(XhttpConfig::default()),
+    )
+    .await
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn accept_xhttp_h2_with_registry<S: zurvan_common::ProxyStream>(
     io: S,
     expected_path: &str,
     registry: Arc<XhttpSessionRegistry>,
 ) -> Result<zurvan_common::BoxedStream> {
-    let mut server = h2::server::handshake(io)
-        .await
-        .map_err(|err| ZurvanError::Protocol(format!("xhttp h2 server handshake: {err}")))?;
-    let base = normalize_xhttp_path(expected_path);
-    let Some(first) = server.accept().await else {
-        return Err(ZurvanError::Closed(
-            "xhttp h2 connection closed before request",
-        ));
-    };
-    let (req, mut respond) =
-        first.map_err(|err| ZurvanError::Protocol(format!("xhttp h2 accept: {err}")))?;
-    let req_path = req.uri().path().to_owned();
-    if !base.is_empty() && !req_path.starts_with(&base) {
-        let resp = http::Response::builder()
-            .status(http::StatusCode::NOT_FOUND)
-            .body(())
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp 404 build: {err}")))?;
-        let _ = respond.send_response(resp, true);
-        return Err(ZurvanError::Protocol(format!(
-            "xhttp path mismatch: got '{req_path}', expected '{base}'"
-        )));
-    }
-
-    let ok_resp = || {
-        http::Response::builder()
-            .status(http::StatusCode::OK)
-            .header("content-type", "application/octet-stream")
-            .header("cache-control", "no-store")
-            .body(())
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp response build: {err}")))
-    };
-
-    if req.method() == http::Method::POST {
-        let suffix = req_path.strip_prefix(&base).unwrap_or(&req_path);
-        if suffix.is_empty() || suffix == "/" {
-            let send = respond
-                .send_response(ok_resp()?, false)
-                .map_err(|err| ZurvanError::Protocol(format!("xhttp send_response: {err}")))?;
-            tokio::spawn(async move {
-                while let Some(Ok((_extra_req, mut extra_respond))) = server.accept().await {
-                    extra_respond.send_reset(h2::Reason::REFUSED_STREAM);
-                }
-            });
-            return Ok(Box::new(XhttpH2Stream {
-                send,
-                recv: req.into_body(),
-                buffered_in: Bytes::new(),
-            }));
-        }
-    }
-
-    registry.reap_idle();
-    let cancel = CancellationToken::new();
-    let mut early_posts = Vec::new();
-    let mut first_req = Some((req, respond));
-
-    let (session_id, mut dl_respond) = loop {
-        let (cur_req, mut cur_respond) = match first_req.take() {
-            Some(pair) => pair,
-            None => {
-                let Some(next) = server.accept().await else {
-                    return Err(ZurvanError::Closed(
-                        "xhttp h2 connection closed before download stream",
-                    ));
-                };
-                next.map_err(|err| ZurvanError::Protocol(format!("xhttp h2 accept: {err}")))?
+    let path = expected_path.to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut sender = Some(tx);
+    tokio::spawn(async move {
+        let _ = serve_h2(io, &path, registry, move |stream| {
+            if let Some(tx) = sender.take() {
+                let _ = tx.send(stream);
             }
+        })
+        .await;
+    });
+    rx.await
+        .map_err(|_| ZurvanError::Closed("XHTTP connection ended"))
+}
+
+fn reject(mut response: h2::server::SendResponse<Bytes>, status: u16) {
+    if let Ok(headers) = http::Response::builder().status(status).body(()) {
+        let _ = response.send_response(headers, true);
+    }
+}
+
+pub async fn serve_h2<S: zurvan_common::ProxyStream>(
+    io: S,
+    path: &str,
+    registry: Arc<XhttpSessionRegistry>,
+    mut dispatch: impl FnMut(zurvan_common::BoxedStream) + Send,
+) -> Result<()> {
+    let mut server = h2::server::Builder::new()
+        .max_concurrent_streams(128)
+        .handshake(io)
+        .await
+        .map_err(|err| ZurvanError::Protocol(format!("xhttp handshake: {err}")))?;
+    let base = normalize_xhttp_path(path);
+    while let Some(next) = server.accept().await {
+        let (req, mut respond) =
+            next.map_err(|err| ZurvanError::Protocol(format!("xhttp accept: {err}")))?;
+        let Some(rest) = req
+            .uri()
+            .path()
+            .strip_prefix(&base)
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+        else {
+            reject(respond, 404);
+            continue;
         };
-        let cur_path = cur_req.uri().path().to_owned();
-        if !base.is_empty() && !cur_path.starts_with(&base) {
-            if let Ok(r) = http::Response::builder()
-                .status(http::StatusCode::NOT_FOUND)
+        let suffix = rest.trim_matches('/');
+        let ok = || {
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/octet-stream")
+                .header("cache-control", "no-store")
                 .body(())
-            {
-                let _ = cur_respond.send_response(r, true);
+                .map_err(|e| ZurvanError::Protocol(e.to_string()))
+        };
+        if suffix.is_empty() && req.method() == http::Method::POST {
+            if let Ok(send) = respond.send_response(ok()?, false) {
+                dispatch(Box::new(XhttpH2Stream {
+                    send,
+                    recv: req.into_body(),
+                    buffered_in: Bytes::new(),
+                }));
             }
             continue;
         }
-        let suffix = cur_path
-            .strip_prefix(&base)
-            .unwrap_or(&cur_path)
-            .trim_start_matches('/');
-        if cur_req.method() == http::Method::GET {
-            let sid = suffix.split('/').next().unwrap_or("default").to_owned();
-            break (sid, cur_respond);
-        } else if cur_req.method() == http::Method::POST {
-            early_posts.push((cur_req, cur_respond));
-        } else if let Ok(r) = http::Response::builder()
-            .status(http::StatusCode::METHOD_NOT_ALLOWED)
-            .body(())
+        let (id, seq) = match suffix.split_once('/') {
+            Some((id, n)) => match n.parse::<u64>() {
+                Ok(n) if n < u64::MAX => (id, Some(n)),
+                _ => {
+                    reject(respond, 400);
+                    continue;
+                }
+            },
+            None => (suffix, None),
+        };
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         {
-            let _ = cur_respond.send_response(r, true);
+            reject(respond, 400);
+            continue;
         }
-    };
-    let (session, uplink_rx, _downlink_rx) =
-        registry.create_session(session_id.clone(), &cancel)?;
-    let send = dl_respond
-        .send_response(ok_resp()?, false)
-        .map_err(|err| ZurvanError::Protocol(format!("xhttp split send_response: {err}")))?;
-
-    for (early_req, early_resp) in early_posts {
-        spawn_xhttp_post_handler(early_req, early_resp, &base, &session, &registry);
-    }
-
-    let loop_cancel = cancel.clone();
-    let loop_registry = Arc::clone(&registry);
-    let loop_session = Arc::clone(&session);
-    tokio::spawn(async move {
-        loop {
-            let next = tokio::select! {
-                biased;
-                () = loop_cancel.cancelled() => {
-                    server.graceful_shutdown();
-                    while let Some(Ok((_req, mut resp))) = server.accept().await {
-                        resp.send_reset(h2::Reason::REFUSED_STREAM);
-                    }
-                    break;
-                }
-                res = server.accept() => res,
-            };
-            let Some(Ok((up_req, mut up_respond))) = next else {
-                break;
-            };
-            if up_req.method() != http::Method::POST {
-                if let Ok(r) = http::Response::builder()
-                    .status(http::StatusCode::METHOD_NOT_ALLOWED)
-                    .body(())
-                {
-                    let _ = up_respond.send_response(r, true);
-                }
+        let id = id.to_owned();
+        if req.method() == http::Method::GET && seq.is_none() {
+            let cancel = CancellationToken::new();
+            let Ok((session, uplink_rx, _)) = registry.create_session(id.clone(), &cancel) else {
+                reject(respond, 409);
                 continue;
-            }
-            spawn_xhttp_post_handler(up_req, up_respond, &base, &loop_session, &loop_registry);
+            };
+            let Ok(send) = respond.send_response(ok()?, false) else {
+                registry.remove(&id);
+                continue;
+            };
+            dispatch(Box::new(XhttpServerSessionStream {
+                uplink_rx,
+                buffered_in: Bytes::new(),
+                send,
+                cancel: session.cancellation(),
+                registry: Some((registry.clone(), id)),
+            }));
+        } else if req.method() == http::Method::POST {
+            let reg = registry.clone();
+            tokio::spawn(async move {
+                let target = async {
+                    if let Some(s) = reg.get(&id) {
+                        return Some(s);
+                    }
+                    let _permit = reg.waiting.try_acquire().ok()?;
+                    loop {
+                        let arrived = reg.arrivals.notified();
+                        if let Some(s) = reg.get(&id) {
+                            return Some(s);
+                        }
+                        arrived.await;
+                    }
+                };
+                if let Ok(Some(session)) =
+                    tokio::time::timeout(Duration::from_secs(8), target).await
+                {
+                    handle_post(req, respond, session, seq);
+                } else {
+                    reject(respond, 404);
+                }
+            });
+        } else {
+            reject(respond, 405);
         }
-    });
-
-    Ok(Box::new(XhttpServerSessionStream {
-        uplink_rx,
-        buffered_in: Bytes::new(),
-        send,
-        cancel,
-        registry: Some((registry, session_id)),
-    }))
+    }
+    Ok(())
 }
 
-fn spawn_xhttp_post_handler(
+fn handle_post(
     up_req: http::Request<h2::RecvStream>,
     mut up_respond: h2::server::SendResponse<Bytes>,
-    base: &str,
-    loop_session: &Arc<XhttpSession>,
-    loop_registry: &Arc<XhttpSessionRegistry>,
+    target_sess: Arc<XhttpSession>,
+    seq_opt: Option<u64>,
 ) {
-    let up_path = up_req.uri().path().to_owned();
-    let tail = up_path
-        .strip_prefix(base)
-        .unwrap_or(&up_path)
-        .trim_start_matches('/');
-    let mut parts = tail.split('/');
-    let req_sid = parts.next().unwrap_or("");
-    let seq_opt = parts.next().and_then(|s| s.parse::<u64>().ok());
-    let target_sess = if !req_sid.is_empty() && req_sid != loop_session.id {
-        match loop_registry.get(req_sid) {
-            Some(s) => s,
-            None => {
-                if let Ok(r) = http::Response::builder()
-                    .status(http::StatusCode::NOT_FOUND)
-                    .body(())
-                {
-                    let _ = up_respond.send_response(r, true);
-                }
-                return;
-            }
-        }
-    } else {
-        Arc::clone(loop_session)
-    };
+    const PACKETS: usize = 1;
+    const STREAM: usize = 2;
+    let mode = if seq_opt.is_some() { PACKETS } else { STREAM };
+    let old = target_sess
+        .mode
+        .compare_exchange(0, mode, Ordering::AcqRel, Ordering::Acquire);
+    if old.is_err() && !(mode == PACKETS && old == Err(PACKETS)) {
+        reject(up_respond, 409);
+        return;
+    }
     let mut body = up_req.into_body();
     if let Some(seq) = seq_opt {
         tokio::spawn(async move {
             let mut assembled = Vec::new();
             let mut too_large = false;
-            while let Some(chunk_res) = body.data().await {
+            loop {
+                let chunk_res = tokio::select! {
+                    ()=target_sess.cancel.cancelled()=>return,
+                    next=body.data()=>match next{Some(c)=>c,None=>break},
+                };
                 let Ok(chunk) = chunk_res else {
                     if let Ok(r) = http::Response::builder()
                         .status(http::StatusCode::BAD_REQUEST)
@@ -1467,6 +1459,10 @@ fn spawn_xhttp_post_handler(
                 }
                 return;
             }
+            if assembled.is_empty() {
+                reject(up_respond, 400);
+                return;
+            }
             let status = if target_sess
                 .push_sequenced(seq, Bytes::from(assembled))
                 .await
@@ -1488,20 +1484,26 @@ fn spawn_xhttp_post_handler(
             return;
         };
         tokio::spawn(async move {
-            let mut seq_local: u64 = 0;
-            while let Some(chunk) = body.data().await {
-                let Ok(chunk) = chunk else { return };
+            loop {
+                let chunk = tokio::select! {
+                    ()=target_sess.cancel.cancelled()=>return,
+                    next=body.data()=>next,
+                };
+                let Some(Ok(chunk)) = chunk else {
+                    break;
+                };
                 let len = chunk.len();
                 if len == 0 {
                     continue;
                 }
-                if target_sess.push_sequenced(seq_local, chunk).await.is_err()
+                if target_sess.uplink_tx.send(chunk).await.is_err()
                     || body.flow_control().release_capacity(len).is_err()
                 {
                     return;
                 }
-                seq_local += 1;
+                target_sess.touch();
             }
+            let _ = target_sess.uplink_tx.send(Bytes::new()).await;
             let _ = response.send_data(Bytes::new(), true);
         });
     }

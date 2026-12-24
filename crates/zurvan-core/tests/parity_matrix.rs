@@ -352,3 +352,77 @@ async fn phase5_and_6_tailscale_server_client_derp_disco_magicdns() {
         assert_eq!(hostname.as_deref(), Some("mybox"));
     }
 }
+
+#[test]
+fn split_uri_preserves_both_endpoints() {
+    let uri = "vless://550e8400-e29b-41d4-a716-446655440000@192.0.2.1:443?security=tls&sni=up.test&type=xhttp&mode=stream-up&path=%2Fx&extra=%7B%22downloadSettings%22%3A%7B%22address%22%3A%22192.0.2.2%22%2C%22port%22%3A443%2C%22security%22%3A%22tls%22%2C%22tlsSettings%22%3A%7B%22serverName%22%3A%22down.test%22%7D%7D%7D";
+    let ob = parse_share_uri(uri).unwrap();
+    let exported = zurvan_config::share_uri::to_share_uri(&ob).unwrap();
+    let copy = parse_share_uri(&exported).unwrap();
+    let OutboundSettings::Vless {
+        transport:
+            Some(TransportConfig::Xhttp {
+                download_settings: Some(dl),
+                ..
+            }),
+        ..
+    } = copy.settings
+    else {
+        panic!()
+    };
+    assert_eq!(dl.server.as_deref(), Some("192.0.2.2"));
+    assert_eq!(dl.tls.unwrap().server_name.as_deref(), Some("down.test"));
+    assert!(parse_share_uri(&uri.replace("%3A443", "%3A70000")).is_err());
+}
+
+#[tokio::test]
+async fn split_separate_h2_connections_cross_flow_windows() {
+    use zurvan_transport::{XhttpConfig, XhttpSessionRegistry, xhttp::serve_h2};
+    for mode in [XhttpMode::StreamUp, XhttpMode::PacketUp] {
+        let reg = XhttpSessionRegistry::new(XhttpConfig::default());
+        let (up, a) = tokio::io::duplex(8192);
+        let (down, b) = tokio::io::duplex(8192);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        for io in [a, b] {
+            let tx = tx.clone();
+            let reg = reg.clone();
+            tokio::spawn(async move {
+                let _ = serve_h2(io, "/test", reg, move |s| {
+                    tx.try_send(s).unwrap();
+                })
+                .await;
+            });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let mut client = XhttpH2Stream::connect_split_io(
+                up,
+                down,
+                "up.test",
+                "/test",
+                "down.test",
+                "/test",
+                mode,
+                &AdaptivePaddingProfile::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut server = rx.recv().await.unwrap();
+            let input = vec![42u8; 262_144];
+            let mut output = vec![0; input.len()];
+            let (a, b) = tokio::join!(client.write_all(&input), server.read_exact(&mut output));
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(input, output);
+            let mut returned = vec![0; input.len()];
+            let (a, b) = tokio::join!(server.write_all(&output), client.read_exact(&mut returned));
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(returned, input);
+            drop(server);
+            assert!(reg.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+}

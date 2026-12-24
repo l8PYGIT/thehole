@@ -212,6 +212,31 @@ async fn serve_vless_connection(
             }
         }
     };
+    if let ServerTransport::Xhttp { ref path } = transport {
+        let stop = cancel.clone();
+        let driver = zurvan_transport::xhttp::serve_h2(
+            stream,
+            path,
+            xhttp_registry,
+            move |sub_stream| {
+                let tag = tag.clone();
+                let users = users.clone();
+                let decryption = decryption.clone();
+                let handler = handler.clone();
+                let child = cancel.child_token();
+                tokio::spawn(async move {
+                    let done = child.clone();
+                    tokio::select! {
+                        ()=done.cancelled()=>{},
+                        result=serve_vless_stream(tag,peer,sub_stream,users,decryption,"xhttp",tls_or_reality,handler,child)=>{
+                            if let Err(err)=result {debug!(%err,"XHTTP session ended");}
+                        }
+                    }
+                });
+            },
+        );
+        return tokio::select! {()=stop.cancelled()=>Ok(()),result=driver=>result};
+    }
     if let ServerTransport::Grpc { ref service_name } = transport {
         let svc = service_name.clone();
         return accept_grpc_h2_streams(stream, &svc, move |sub_stream| {
@@ -274,7 +299,16 @@ async fn serve_vless_stream(
         stream = Box::new(XrayVlessEncStream::accept(stream, &dec_cfg).await?);
     }
 
-    let req = read_vless_request(&mut stream).await?;
+    let req = if transport_name == "xhttp" {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            read_vless_request(&mut stream),
+        )
+        .await
+        .map_err(|_| zurvan_common::ZurvanError::Cancelled)??
+    } else {
+        read_vless_request(&mut stream).await?
+    };
     let user_entry = users
         .get(&req.uuid)
         .ok_or_else(|| ZurvanError::Protocol("unauthorized VLESS UUID".to_owned()))?;
