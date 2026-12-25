@@ -23,4 +23,4 @@ Runtime panics (`unwrap`, `expect`, `panic`, `todo`, `unimplemented`) are denied
 
 Do **not** open public GitHub issues for security vulnerabilities.
 
-Submit private reports via [GitHub Security Advisories](https://github.com/l8PYGIT/thehole/security/advisories/new) with a minimal reproduction or proof of concept and affected version (`zurvan --version`).
+Submit private reports via [GitHub Security Advisories](https://github.com/theholecore/thehole/security/advisories/new) with a minimal reproduction or proof of concept and affected version (`zurvan --version`).

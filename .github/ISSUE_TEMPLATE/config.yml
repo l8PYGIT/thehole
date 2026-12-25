@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security Vulnerability (Private)
-    url: https://github.com/l8PYGIT/thehole/security/advisories/new
+    url: https://github.com/theholecore/thehole/security/advisories/new
     about: Report security vulnerabilities privately via GitHub Security Advisories.
   - name: Paired Panel (Gozar)
-    url: https://github.com/l8PYGIT/gozar
-    about: Issues related to the control plane, web UI, or subscriptions belong in l8PYGIT/gozar.
+    url: https://github.com/theholecore/gozar
+    about: Issues related to the control plane, web UI, or subscriptions belong in theholecore/gozar.

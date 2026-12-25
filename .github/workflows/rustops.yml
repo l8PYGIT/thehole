@@ -33,8 +33,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: |
-            ghcr.io/l8pygit/thehole:rustops
-            ghcr.io/l8pygit/thehole:${{ github.sha }}
+            ghcr.io/theholecore/thehole:rustops
+            ghcr.io/theholecore/thehole:${{ github.sha }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -43,9 +43,9 @@ jobs:
           set -eu
           export DIDVAN_ZURVAN_TOKEN=$(openssl rand -hex 32)
           docker network create --internal pair
-          docker run -d --name thehole --network pair -e DIDVAN_ZURVAN_TOKEN -e THEHOLE_STACK_API=1 -e THEHOLE_LEDGER=/data/core.ledger -v ledger:/data ghcr.io/l8pygit/thehole:rustops
+          docker run -d --name thehole --network pair -e DIDVAN_ZURVAN_TOKEN -e THEHOLE_STACK_API=1 -e THEHOLE_LEDGER=/data/core.ledger -v ledger:/data ghcr.io/theholecore/thehole:rustops
           docker exec thehole curl --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:9090/health
       - name: Publish tested image
         run: |
-          docker push ghcr.io/l8pygit/thehole:${{ github.sha }}
-          docker push ghcr.io/l8pygit/thehole:rustops
+          docker push ghcr.io/theholecore/thehole:${{ github.sha }}
+          docker push ghcr.io/theholecore/thehole:rustops

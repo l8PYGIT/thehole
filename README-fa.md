@@ -1,7 +1,7 @@
 <div dir="rtl">
 
 <p align="center">
-  <a href="https://github.com/l8PYGIT/thehole">
+  <a href="https://github.com/theholecore/thehole">
     <img src=".github/assets/banner.png" alt="thehole — هسته پراکسی Rust" width="100%">
   </a>
 </p>
@@ -9,18 +9,18 @@
 <h1 align="center">thehole</h1>
 
 <p align="center">
-  <strong>هسته پراکسی جامع، memory-safe و zero-allocation به زبان Rust برای پنل <a href="https://github.com/l8PYGIT/gozar">گذر (Gozar)</a></strong>
+  <strong>هسته پراکسی جامع، memory-safe و zero-allocation به زبان Rust برای پنل <a href="https://github.com/theholecore/gozar">گذر (Gozar)</a></strong>
 </p>
 
 <p align="center" dir="ltr">
-  <a href="https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0">
-    <img src="https://img.shields.io/github/v/release/l8PYGIT/thehole?style=flat-square&color=007BB5&label=release" alt="Latest Release">
+  <a href="https://github.com/theholecore/thehole/releases/tag/v0.2.0">
+    <img src="https://img.shields.io/github/v/release/theholecore/thehole?style=flat-square&color=007BB5&label=release" alt="Latest Release">
   </a>
-  <a href="https://github.com/l8PYGIT/thehole/actions/workflows/rustops.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/l8PYGIT/thehole/rustops.yml?branch=codex%2Fworker-ingress&style=flat-square&label=ci" alt="RustOps CI">
+  <a href="https://github.com/theholecore/thehole/actions/workflows/rustops.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/theholecore/thehole/rustops.yml?branch=codex%2Fworker-ingress&style=flat-square&label=ci" alt="RustOps CI">
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/l8PYGIT/thehole?style=flat-square&color=6E6E6E" alt="AGPL-3.0 License">
+    <img src="https://img.shields.io/github/license/theholecore/thehole?style=flat-square&color=6E6E6E" alt="AGPL-3.0 License">
   </a>
   <a href="https://www.rust-lang.org">
     <img src="https://img.shields.io/badge/rust-edition%202024-F08700?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024">
@@ -28,11 +28,11 @@
   <a href="#پشتیبانی-چندپلتفرمی">
     <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android-6E6E6E?style=flat-square" alt="Platforms">
   </a>
-  <a href="https://github.com/l8PYGIT/gozar">
+  <a href="https://github.com/theholecore/gozar">
     <img src="https://img.shields.io/badge/panel-Gozar%20v0.3.0-007BB5?style=flat-square" alt="Paired Panel">
   </a>
-  <a href="https://github.com/l8PYGIT/thehole/stargazers">
-    <img src="https://img.shields.io/github/stars/l8PYGIT/thehole?style=flat-square&color=6E6E6E" alt="GitHub Stars">
+  <a href="https://github.com/theholecore/thehole/stargazers">
+    <img src="https://img.shields.io/github/stars/theholecore/thehole?style=flat-square&color=6E6E6E" alt="GitHub Stars">
   </a>
 </p>
 
@@ -44,7 +44,7 @@
 
 ## معرفی
 
-**`thehole`** یک هسته پراکسی چندپلتفرمی و memory-safe نوشته‌شده با **Rust (Edition 2024)** است که به عنوان لایه اجرایی (Data Plane) پنل [**گذر (Gozar)**](https://github.com/l8PYGIT/gozar) کار می‌کند. این هسته موتور رله با تخصیص حافظه صفر، شتاب‌دهنده‌های کرنل لینوکس (`splice`، `kTLS`، `io_uring`)، مجموعه قوانین `mmap`‌شده `.zrs`، دفتر کل ضدکرش SQLite (`THEHOLE_LEDGER`)، ورکر ایزوله XTLS **REALITY** و hot-reload بدون توقف با `arc-swap` را یکجا فراهم می‌کند.
+**`thehole`** یک هسته پراکسی چندپلتفرمی و memory-safe نوشته‌شده با **Rust (Edition 2024)** است که به عنوان لایه اجرایی (Data Plane) پنل [**گذر (Gozar)**](https://github.com/theholecore/gozar) کار می‌کند. این هسته موتور رله با تخصیص حافظه صفر، شتاب‌دهنده‌های کرنل لینوکس (`splice`، `kTLS`، `io_uring`)، مجموعه قوانین `mmap`‌شده `.zrs`، دفتر کل ضدکرش SQLite (`THEHOLE_LEDGER`)، ورکر ایزوله XTLS **REALITY** و hot-reload بدون توقف با `arc-swap` را یکجا فراهم می‌کند.
 
 ---
 
@@ -106,7 +106,7 @@ bash packaging/package-release.sh
 
 ## امنیت و مشارکت
 
-- **گزارش آسیب‌پذیری:** از طریق [GitHub Security Advisories](https://github.com/l8PYGIT/thehole/security/advisories/new) ([SECURITY.md](SECURITY.md)).
+- **گزارش آسیب‌پذیری:** از طریق [GitHub Security Advisories](https://github.com/theholecore/thehole/security/advisories/new) ([SECURITY.md](SECURITY.md)).
 - **مشارکت:** پیش از ارسال PR، فایل‌های [CONTRIBUTING.md](CONTRIBUTING.md) و [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) را بخوانید.
 
 ---
@@ -115,6 +115,6 @@ bash packaging/package-release.sh
 
 منتشرشده تحت لایسنس **GNU Affero General Public License v3.0** ([LICENSE](LICENSE)).
 
-`thehole` یک فورک عمومی از [Zurvan](https://github.com/Zurvan-Core/Zurvan) برای پنل [Gozar](https://github.com/l8PYGIT/gozar) است.
+`thehole` یک فورک عمومی از [Zurvan](https://github.com/Zurvan-Core/Zurvan) برای پنل [Gozar](https://github.com/theholecore/gozar) است.
 
 </div>

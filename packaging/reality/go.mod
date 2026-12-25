@@ -1,4 +1,4 @@
-module github.com/l8PYGIT/thehole/reality
+module github.com/theholecore/thehole/reality
 
 go 1.27
 

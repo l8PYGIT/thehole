@@ -19,7 +19,7 @@ Thank you for contributing to **thehole**. Every bug report, interoperability fi
 ### Building & Testing Locally
 
 ```bash
-git clone https://github.com/l8PYGIT/thehole.git
+git clone https://github.com/theholecore/thehole.git
 cd thehole
 
 cargo build --workspace
@@ -94,7 +94,7 @@ Open a GitHub issue using the bug report template and include:
 
 ## Security Disclosures
 
-Do **not** report security vulnerabilities in public issues. Follow [SECURITY.md](SECURITY.md) and submit private reports via [GitHub Security Advisories](https://github.com/l8PYGIT/thehole/security/advisories/new).
+Do **not** report security vulnerabilities in public issues. Follow [SECURITY.md](SECURITY.md) and submit private reports via [GitHub Security Advisories](https://github.com/theholecore/thehole/security/advisories/new).
 
 ---
 

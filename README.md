@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://github.com/l8PYGIT/thehole">
+  <a href="https://github.com/theholecore/thehole">
     <img src=".github/assets/banner.png" alt="thehole — Memory-Safe Rust Proxy Core" width="100%">
   </a>
 </p>
@@ -7,18 +7,18 @@
 <h1 align="center">thehole</h1>
 
 <p align="center">
-  <strong>Memory-Safe, Zero-Allocation Rust Universal Proxy Core for <a href="https://github.com/l8PYGIT/gozar">Gozar</a></strong>
+  <strong>Memory-Safe, Zero-Allocation Rust Universal Proxy Core for <a href="https://github.com/theholecore/gozar">Gozar</a></strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0">
-    <img src="https://img.shields.io/github/v/release/l8PYGIT/thehole?style=flat-square&color=007BB5&label=release" alt="Latest Release">
+  <a href="https://github.com/theholecore/thehole/releases/tag/v0.2.0">
+    <img src="https://img.shields.io/github/v/release/theholecore/thehole?style=flat-square&color=007BB5&label=release" alt="Latest Release">
   </a>
-  <a href="https://github.com/l8PYGIT/thehole/actions/workflows/rustops.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/l8PYGIT/thehole/rustops.yml?branch=codex%2Fworker-ingress&style=flat-square&label=ci" alt="RustOps CI">
+  <a href="https://github.com/theholecore/thehole/actions/workflows/rustops.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/theholecore/thehole/rustops.yml?branch=codex%2Fworker-ingress&style=flat-square&label=ci" alt="RustOps CI">
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/l8PYGIT/thehole?style=flat-square&color=6E6E6E" alt="AGPL-3.0 License">
+    <img src="https://img.shields.io/github/license/theholecore/thehole?style=flat-square&color=6E6E6E" alt="AGPL-3.0 License">
   </a>
   <a href="https://www.rust-lang.org">
     <img src="https://img.shields.io/badge/rust-edition%202024-F08700?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024">
@@ -26,11 +26,11 @@
   <a href="#cross-platform-support">
     <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android-6E6E6E?style=flat-square" alt="Platforms">
   </a>
-  <a href="https://github.com/l8PYGIT/gozar">
+  <a href="https://github.com/theholecore/gozar">
     <img src="https://img.shields.io/badge/panel-Gozar%20v0.3.0-007BB5?style=flat-square" alt="Paired Panel">
   </a>
-  <a href="https://github.com/l8PYGIT/thehole/stargazers">
-    <img src="https://img.shields.io/github/stars/l8PYGIT/thehole?style=flat-square&color=6E6E6E" alt="GitHub Stars">
+  <a href="https://github.com/theholecore/thehole/stargazers">
+    <img src="https://img.shields.io/github/stars/theholecore/thehole?style=flat-square&color=6E6E6E" alt="GitHub Stars">
   </a>
 </p>
 
@@ -56,7 +56,7 @@
 
 ## Overview
 
-**thehole** is a memory-safe, cross-platform proxy core engineered in **Rust (Edition 2024)** as the paired data plane for [**Gozar**](https://github.com/l8PYGIT/gozar). It combines a bounded zero-allocation slab relay engine, Linux kernel offloads (`splice`, `kTLS`, `io_uring`), memory-mapped `.zrs` zero-copy rule-sets, a crash-safe SQLite enforcement ledger (`THEHOLE_LEDGER`), an isolated XTLS **REALITY** worker (`thehole-reality`), and wait-free `arc-swap` hot reloads.
+**thehole** is a memory-safe, cross-platform proxy core engineered in **Rust (Edition 2024)** as the paired data plane for [**Gozar**](https://github.com/theholecore/gozar). It combines a bounded zero-allocation slab relay engine, Linux kernel offloads (`splice`, `kTLS`, `io_uring`), memory-mapped `.zrs` zero-copy rule-sets, a crash-safe SQLite enforcement ledger (`THEHOLE_LEDGER`), an isolated XTLS **REALITY** worker (`thehole-reality`), and wait-free `arc-swap` hot reloads.
 
 ---
 
@@ -90,9 +90,9 @@ flowchart LR
 
 - **Managed SQLite Ledger (`THEHOLE_LEDGER`):** Reserving quota before forwarding and confirming accepted bytes after write ensures crash-safe accounting. Unsettled bytes stay separate from confirmed usage. Policy succession is tracked per node and fails closed on replay or divergence.
 - **Official REALITY Worker (`thehole-reality`):** Build with Go 1.27 via `bash packaging/reality/build.sh` before packaging. The core passes accepted raw TCP connections over a private Unix socket with zero extra listening ports.
-- **XHTTP Split-IP (`xhttp-pair`):** Upload and download legs can be separated across two servers over authenticated HTTP/2 with verified TLS or REALITY. See the [Gozar Split-IP guide](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/docs/split-ip.md).
-- **Cloudflare Worker over WSS:** Optional `worker-ws` transport authenticating the relay with `THEHOLE_WORKER_TOKEN`. See [Gozar worker/README.md](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/worker/README.md).
-- **Paired Release:** Download [`v0.2.0`](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0) for Linux x86_64 and read [RELEASE.md](RELEASE.md) for qualification scope and recovery instructions.
+- **XHTTP Split-IP (`xhttp-pair`):** Upload and download legs can be separated across two servers over authenticated HTTP/2 with verified TLS or REALITY. See the [Gozar Split-IP guide](https://github.com/theholecore/gozar/blob/codex/worker-ingress/docs/split-ip.md).
+- **Cloudflare Worker over WSS:** Optional `worker-ws` transport authenticating the relay with `THEHOLE_WORKER_TOKEN`. See [Gozar worker/README.md](https://github.com/theholecore/gozar/blob/codex/worker-ingress/worker/README.md).
+- **Paired Release:** Download [`v0.2.0`](https://github.com/theholecore/thehole/releases/tag/v0.2.0) for Linux x86_64 and read [RELEASE.md](RELEASE.md) for qualification scope and recovery instructions.
 
 ---
 
@@ -146,7 +146,7 @@ unshare --user --map-root-user --net bash -c \
 
 ## Security &amp; Contributing
 
-- **Security Policy:** Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/l8PYGIT/thehole/security/advisories/new). See [SECURITY.md](SECURITY.md) for the workspace `unsafe_code` audit scope.
+- **Security Policy:** Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/theholecore/thehole/security/advisories/new). See [SECURITY.md](SECURITY.md) for the workspace `unsafe_code` audit scope.
 - **Contributing:** Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ---
@@ -155,4 +155,4 @@ unshare --user --map-root-user --net bash -c \
 
 Licensed under the **GNU Affero General Public License v3.0** ([LICENSE](LICENSE)).
 
-`thehole` is a public fork of [Zurvan](https://github.com/Zurvan-Core/Zurvan) maintained for [Gozar](https://github.com/l8PYGIT/gozar), modified under AGPL-3.0.
+`thehole` is a public fork of [Zurvan](https://github.com/Zurvan-Core/Zurvan) maintained for [Gozar](https://github.com/theholecore/gozar), modified under AGPL-3.0.

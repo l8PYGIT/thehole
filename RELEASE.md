@@ -1,6 +1,6 @@
 ## Paired release v0.2.0
 
-This build targets Linux x86_64 with glibc 2.39 or newer. Use the same version of [Gozar](https://github.com/l8PYGIT/gozar/releases/tag/v0.2.0), its agent and [thehole](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0). Download each archive and SHA256SUMS to a separate directory. Verify the archive before extraction. Checksums detect corruption and are unsigned.
+This build targets Linux x86_64 with glibc 2.39 or newer. Use the same version of [Gozar](https://github.com/theholecore/gozar/releases/tag/v0.2.0), its agent and [thehole](https://github.com/theholecore/thehole/releases/tag/v0.2.0). Download each archive and SHA256SUMS to a separate directory. Verify the archive before extraction. Checksums detect corruption and are unsigned.
 
 ```bash
 sha256sum --strict -c SHA256SUMS
