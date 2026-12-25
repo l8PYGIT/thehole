@@ -24,6 +24,9 @@ pub enum ZurvanError {
     #[error("invalid address '{0}'")]
     InvalidAddress(String),
 
+    #[error("SOCKS5 destination rejected with reply code 0x{0:02x}")]
+    DestinationRejected(u8),
+
     #[error("protocol error: {0}")]
     Protocol(String),
 

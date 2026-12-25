@@ -92,13 +92,6 @@ impl Observatory {
         while let Some(Ok((member_tag, res))) = join_set.join_next().await {
             let rtt_dur = res.rtt_ms.map(Duration::from_millis);
             spec.group.record_probe(&member_tag, rtt_dur);
-            if let Some(breaker) = self.manager.breaker(&member_tag) {
-                if let Some(d) = rtt_dur {
-                    breaker.record_success(d);
-                } else {
-                    breaker.record_failure(Instant::now());
-                }
-            }
             self.statuses.insert(
                 member_tag.clone(),
                 ObservatoryNodeStatus {

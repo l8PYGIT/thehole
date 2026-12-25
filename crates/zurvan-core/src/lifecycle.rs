@@ -209,6 +209,9 @@ impl SessionHandler for LiveSessionHandler {
             let snap = self.snapshot.load_full();
 
             let permit = self.meter.as_ref().map(|m| m.permit(&meta)).transpose()?;
+            if let Some(permit) = &permit {
+                permit.check_admission().await?;
+            }
             if permit.is_none()
                 && meta.destination.port == 53
                 && (snap.dns_engine.is_some() || snap.fakeip.is_some())
@@ -431,6 +434,9 @@ impl SessionHandler for LiveSessionHandler {
             let snap = self.snapshot.load_full();
 
             let permit = self.meter.as_ref().map(|m| m.permit(&meta)).transpose()?;
+            if let Some(permit) = &permit {
+                permit.check_admission().await?;
+            }
             if permit.is_none()
                 && meta.destination.port == 53
                 && (snap.dns_engine.is_some() || snap.fakeip.is_some())
@@ -530,32 +536,14 @@ impl SessionHandler for LiveSessionHandler {
                 zurvan_common::ConnectionCancellation::from_token(meta.id, cancel.child_token());
             let guard = self.tracker.try_register(meta.clone(), conn_cancel)?;
             let cancel = guard.cancellation().token();
-            let breaker = snap.outbounds.breaker(&decision.outbound);
-            let dial_start = Instant::now();
-            if let Some(b) = &breaker
-                && !b.allow_request(dial_start)
-            {
-                return Err(ZurvanError::Other(format!(
-                    "outbound '{}': circuit breaker open",
-                    decision.outbound
-                )));
-            }
             let dial = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(()),
                 result = outbound.dial_udp(&meta) => result,
             };
             let outbound_pkt = match dial {
-                Ok(pkt) => {
-                    if let Some(b) = &breaker {
-                        b.record_success(dial_start.elapsed());
-                    }
-                    pkt
-                }
+                Ok(pkt) => pkt,
                 Err(err) => {
-                    if let Some(b) = &breaker {
-                        b.record_failure(Instant::now());
-                    }
                     warn!(
                         "from {} failed udp:{} [{} -> {}]: {}",
                         meta.source, meta.destination, meta.inbound_tag, decision.outbound, err
@@ -3570,6 +3558,13 @@ fn build_outbounds_full_with_statuses(
         }
     }
 
+    for ob in &cfg.outbounds {
+        if matches!(ob.settings, OutboundSettings::Direct { .. } | OutboundSettings::Block { .. }
+            | OutboundSettings::Selector { .. } | OutboundSettings::UrlTest { .. }
+            | OutboundSettings::Fallback { .. } | OutboundSettings::LoadBalance { .. }) {
+            mgr.disable_breaker(&ob.tag);
+        }
+    }
     Ok((mgr, obs_groups, ts_outbounds, obs_statuses))
 }
 
@@ -3714,7 +3709,7 @@ fn build_inbound_sniff_map(cfg: &Config) -> BTreeMap<String, (bool, bool)> {
 fn compile_rule_spec(
     rule: &RouteRuleConfig,
     loaded_rule_sets: &BTreeMap<String, Arc<MmapRuleSet>>,
-) -> RuleSpec {
+) -> Result<RuleSpec> {
     let action = match rule.action {
         CfgRuleAction::Reject => RouteActionKind::Reject,
         CfgRuleAction::RejectDrop => RouteActionKind::RejectDrop,
@@ -3725,8 +3720,9 @@ fn compile_rule_spec(
     let rule_sets: Vec<Arc<MmapRuleSet>> = rule
         .rule_set
         .iter()
-        .filter_map(|tag| loaded_rule_sets.get(tag).cloned())
-        .collect();
+        .map(|tag| loaded_rule_sets.get(tag).cloned().ok_or_else(||
+            ZurvanError::Other(format!("required routing rule-set '{tag}' unavailable"))))
+        .collect::<Result<_>>()?;
     let networks: Vec<zurvan_common::Network> = rule
         .network
         .iter()
@@ -3758,7 +3754,7 @@ fn compile_rule_spec(
             parsed
         })
         .collect();
-    RuleSpec {
+    Ok(RuleSpec {
         outbound: rule.outbound.clone(),
         action,
         sub_rule: rule.sub_rule.clone(),
@@ -3780,7 +3776,7 @@ fn compile_rule_spec(
         wifi_bssids: rule.wifi_bssid.clone(),
         rule_sets,
         ..RuleSpec::default()
-    }
+    })
 }
 
 fn spawn_remote_ruleset_refreshers(
@@ -3862,7 +3858,7 @@ fn spawn_remote_ruleset_refreshers(
     }
 }
 
-fn build_router_from_config(cfg: &Config) -> Result<Router> {
+pub fn build_router_from_config(cfg: &Config) -> Result<Router> {
     let default_tag = cfg
         .route
         .final_outbound
@@ -3881,7 +3877,7 @@ fn build_router_from_config(cfg: &Config) -> Result<Router> {
                         tag = %rs_cfg.tag,
                         path = %path.display(),
                         error = %err,
-                        "failed to mmap .zrs rule-set (continuing without it)"
+                        "failed to load .zrs rule-set"
                     );
                 }
             }
@@ -3893,7 +3889,7 @@ fn build_router_from_config(cfg: &Config) -> Result<Router> {
         .rules
         .iter()
         .map(|r| compile_rule_spec(r, &loaded_rule_sets))
-        .collect();
+        .collect::<Result<_>>()?;
 
     let mut sub_specs: BTreeMap<String, Vec<RuleSpec>> = BTreeMap::new();
     for (name, rules) in &cfg.route.sub_rules {
@@ -3902,7 +3898,7 @@ fn build_router_from_config(cfg: &Config) -> Result<Router> {
             rules
                 .iter()
                 .map(|r| compile_rule_spec(r, &loaded_rule_sets))
-                .collect(),
+                .collect::<Result<_>>()?,
         );
     }
 

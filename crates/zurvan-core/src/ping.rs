@@ -291,6 +291,18 @@ pub async fn real_delay_ping(
         "ping",
     );
 
+    let expected = |code: u16| {
+        if parsed
+            .path
+            .split('?')
+            .next()
+            .is_some_and(|p| p.ends_with("/generate_204"))
+        {
+            code == 204
+        } else {
+            (200..300).contains(&code)
+        }
+    };
     let probe = async {
         let first_start = Instant::now();
         let raw_stream = outbound.dial_tcp(&meta).await?;
@@ -326,9 +338,10 @@ pub async fn real_delay_ping(
             .unwrap_or(u64::MAX)
             .max(1);
 
-        if first_head
-            .to_ascii_lowercase()
-            .contains("connection: close")
+        if !expected(first_code)
+            || first_head
+                .to_ascii_lowercase()
+                .contains("connection: close")
         {
             return Ok::<(u16, u64), ZurvanError>((first_code, first_rtt));
         }
@@ -353,6 +366,13 @@ pub async fn real_delay_ping(
     };
 
     match tokio::time::timeout(timeout, probe).await {
+        Ok(Ok((code, _))) if !expected(code) => RealDelayResult {
+            tag,
+            url: url.to_owned(),
+            status_code: Some(code),
+            rtt_ms: None,
+            error: Some(format!("unexpected HTTP status {code}")),
+        },
         Ok(Ok((code, rtt))) => RealDelayResult {
             tag,
             url: url.to_owned(),

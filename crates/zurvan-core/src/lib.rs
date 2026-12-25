@@ -148,6 +148,40 @@ mod tests {
     impl ProxyStream for DuplexProxyStream {}
 
     #[tokio::test]
+    async fn one_probe_counts_once_and_recovery_requires_confirmation() -> Result<()> {
+        let mut manager = OutboundManager::new(CircuitBreakerConfig::default());
+        manager.register(MockOutbound::new("first", false), None);
+        manager.register(MockOutbound::new("second", true), None);
+        let mgr = Arc::new(manager);
+        let group = Arc::new(UrlTestOutbound::new("auto", vec!["first".into(),"second".into()], Duration::from_millis(20),mgr.clone())?);
+        let obs = Observatory::new(mgr.clone(),vec![ObservatoryGroupSpec {
+            tag: "auto".into(), members:vec!["first".into()], url:"http://127.0.0.1:1".into(),
+            interval: Duration::from_secs(1), timeout:Duration::from_secs(1),group:group.clone()
+        }]);
+        let breaker=mgr.breaker("first").ok_or_else(|| ZurvanError::Other("no breaker".into()))?;
+        for expected in [CircuitState::Closed,CircuitState::Closed,CircuitState::Open] {
+            obs.probe_once().await;
+            assert_eq!(breaker.state(),expected);
+        }
+        let meta = SessionMeta::new(
+            Network::Tcp, std::net::SocketAddr::from(([127,0,0,1],10000)),
+            Address::from_domain("example.invalid",443), "test",
+        );
+        let _stream = group.dial_tcp(&meta).await?;
+        assert_eq!(group.active(),"second");
+        for _ in 0..4 {
+            assert!(group.dial_udp(&meta).await.is_err());
+        }
+        assert!(mgr.breaker("second").is_some_and(|b| b.state() == CircuitState::Closed));
+        group.record_probe("second",Some(Duration::from_millis(90)));
+        group.record_probe("first",Some(Duration::from_millis(10)));
+        assert_eq!(group.active(),"second");
+        group.record_probe("first",Some(Duration::from_millis(10)));
+        assert_eq!(group.active(),"first");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn outbound_groups_circuit_breakers_and_detour_chaining() {
         let mut mgr = OutboundManager::new(CircuitBreakerConfig {
             failure_threshold: 2,

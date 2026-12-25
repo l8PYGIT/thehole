@@ -145,6 +145,9 @@ impl Socks5Outbound {
 
         let mut hdr = [0_u8; 4];
         tcp.read_exact(&mut hdr).await.map_err(ZurvanError::Io)?;
+        if hdr[0] == 5 && (2..=8).contains(&hdr[1]) {
+            return Err(ZurvanError::DestinationRejected(hdr[1]));
+        }
         if hdr[0] != 0x05 || hdr[1] != 0x00 {
             return Err(ZurvanError::Protocol(format!(
                 "SOCKS5 CONNECT failed with reply code 0x{:02x}",

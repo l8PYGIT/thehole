@@ -334,6 +334,46 @@ impl Permit {
             .map_err(failed)?
     }
 
+    pub(crate) async fn check_admission(&self) -> Result<()> {
+        let grant = self.check()?;
+        if grant.limit.is_none() && grant.raw_limit.is_none() {
+            return Ok(());
+        }
+        let permit = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = permit.meter.db.lock().map_err(failed)?;
+            if permit.available(&db, &permit.check()?, 1)? < 1 {
+                return Err(failed("quota exhausted"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(failed)?
+    }
+
+    fn available(&self, db: &Connection, grant: &Grant, wanted: i64) -> Result<i64> {
+        let key = self.account.to_string();
+        let epoch = self.epoch.to_string();
+        let rate = grant.rates.get(&self.tag).copied().unwrap_or(100);
+        let mut n = wanted;
+        if let Some(cap) = grant.raw_limit {
+            let used: i64 = db.query_row("SELECT coalesce(sum(up+down+pending),0) FROM usage WHERE account=?1 AND epoch=?2", params![key,epoch], |r|r.get(0)).map_err(failed)?;
+            n = n.min(cap.saturating_sub(used));
+        }
+        if let Some(cap) = grant.limit.filter(|_| rate != 0) {
+            let (used, extra): (i64, i64) = db
+                .query_row(
+                    "SELECT coalesce(sum(up+down),0),coalesce(sum(fraction+reserved),0) FROM charges WHERE account=? AND epoch=?",
+                    params![key, epoch],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(failed)?;
+            let budget = (i128::from(cap) - i128::from(used)) * 100 - i128::from(extra);
+            n = i64::try_from(i128::from(n).min(budget / i128::from(rate))).map_err(failed)?;
+        }
+        Ok(n)
+    }
+
     fn reserve_sync(&self, wanted: i64, whole: bool) -> Result<Reservation> {
         let mut db = self.meter.db.lock().map_err(failed)?;
         let tx = db
@@ -348,22 +388,7 @@ impl Permit {
             params![key, epoch],
         )
         .map_err(failed)?;
-        let mut n = wanted;
-        if let Some(cap) = grant.raw_limit {
-            let used: i64 = tx.query_row("SELECT coalesce(sum(up+down+pending),0) FROM usage WHERE account=?1 AND epoch=?2", params![key,epoch], |r|r.get(0)).map_err(failed)?;
-            n = n.min(cap.saturating_sub(used));
-        }
-        if let Some(cap) = grant.limit.filter(|_| rate != 0) {
-            let (used, extra): (i64, i64) = tx
-                .query_row(
-                    "SELECT up+down,fraction+reserved FROM charges WHERE account=? AND epoch=?",
-                    params![key, epoch],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(failed)?;
-            let budget = (i128::from(cap) - i128::from(used)) * 100 - i128::from(extra);
-            n = i64::try_from(i128::from(n).min(budget / i128::from(rate))).map_err(failed)?;
-        }
+        let n = self.available(&tx, &grant, wanted)?;
         if n <= 0 || (whole && n < wanted) {
             return Err(failed("quota exhausted"));
         }
@@ -642,6 +667,7 @@ final="direct"
             reserved += n.unwrap();
         }
         assert_eq!(reserved, 1024);
+        assert!(permit.check_admission().await.is_err());
         permit
             .settle(
                 Reservation {
@@ -653,6 +679,7 @@ final="direct"
             )
             .await
             .unwrap();
+        assert!(permit.check_admission().await.is_ok());
         assert_eq!(permit.reserve(64, false).await.unwrap().size, 24);
         assert!(permit.reserve(1, true).await.is_err());
     }

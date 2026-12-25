@@ -407,6 +407,44 @@ struct RunOptions<'a> {
     log_level: &'a str,
 }
 
+#[derive(Clone)]
+struct RunLog(Option<std::sync::mpsc::SyncSender<Vec<u8>>>);
+
+impl RunLog {
+    fn new() -> Self {
+        if std::env::var_os("THEHOLE_LEDGER").is_none() {
+            return Self(None);
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+        std::thread::spawn(move || {
+            for event in receiver {
+                if std::io::Write::write_all(&mut std::io::stdout(), &event).is_err() {
+                    break;
+                }
+            }
+        });
+        Self(Some(sender))
+    }
+}
+
+impl std::io::Write for RunLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(sender) = &self.0 {
+            let _ = sender.try_send(buf.to_vec());
+            Ok(buf.len())
+        } else {
+            std::io::stdout().write(buf)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.0.is_none() {
+            std::io::stdout().flush()?;
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
     let RunOptions {
@@ -426,7 +464,9 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
         format,
         log_level,
     } = opts;
+    let log = RunLog::new();
     let _ = tracing_subscriber::fmt()
+        .with_writer(move || log.clone())
         .with_target(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -856,6 +896,10 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
 fn cmd_check(config: &PathBuf, format: Option<FormatArg>, dump_redacted: bool) -> ExitCode {
     match load_from_file(config, format.map(Into::into)) {
         Ok(parsed) => {
+            if let Err(err) = zurvan_core::lifecycle::build_router_from_config(&parsed) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
             println!(
                 "Configuration '{}' is valid ({} inbound(s), {} outbound(s), {} route rule(s)).",
                 config.display(),
