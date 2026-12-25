@@ -17,7 +17,10 @@
     <img src="https://img.shields.io/github/v/release/theholecore/thehole?style=flat-square&color=007BB5&label=release" alt="Latest Release">
   </a>
   <a href="https://github.com/theholecore/thehole/actions/workflows/rustops.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/theholecore/thehole/rustops.yml?branch=codex%2Fworker-ingress&style=flat-square&label=ci" alt="RustOps CI">
+    <img src="https://img.shields.io/github/actions/workflow/status/theholecore/thehole/rustops.yml?branch=master&style=flat-square&label=ci" alt="RustOps CI">
+  </a>
+  <a href="https://theholecore.github.io/fa/">
+    <img src="https://img.shields.io/badge/docs-theholecore.github.io-007BB5?style=flat-square" alt="Official Documentation">
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/github/license/theholecore/thehole?style=flat-square&color=6E6E6E" alt="AGPL-3.0 License">
@@ -37,7 +40,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>فارسی</strong>
+  <a href="README.md">English</a> · <strong>فارسی</strong> · <a href="https://theholecore.github.io/fa/">وب‌سایت و مستندات</a> · <a href="https://github.com/theholecore/thehole/releases">انتشارها</a>
 </p>
 
 ---
@@ -100,7 +103,7 @@ bash packaging/package-release.sh
 
 </div>
 
-برای اطلاعات کامل درباره `THEHOLE_LEDGER`، بازیابی و محدودیت‌های qualification به [RELEASE.md](RELEASE.md) و برای استقرار کانتینری به [RUSTOPS.md](RUSTOPS.md) مراجعه کنید.
+برای مطالعه مستندات کامل دوزبانه به **[https://theholecore.github.io/fa/](https://theholecore.github.io/fa/)**، برای اطلاعات کامل درباره `THEHOLE_LEDGER`، بازیابی و محدودیت‌های qualification به [RELEASE.md](RELEASE.md) و برای استقرار کانتینری به [RUSTOPS.md](RUSTOPS.md) مراجعه کنید.
 
 ---
 

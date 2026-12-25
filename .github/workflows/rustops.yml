@@ -1,7 +1,7 @@
 name: RustOps image
 on:
   push:
-    branches: [codex/worker-ingress]
+    branches: [master, codex/worker-ingress]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/codex/worker-ingress'
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/codex/worker-ingress' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

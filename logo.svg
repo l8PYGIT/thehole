@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <path d="M114.14 103.88 A208.00 208.00 0 0 1 397.86 103.88" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M422.12 130.82 A208.00 208.00 0 0 1 462.86 234.26" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M462.86 277.74 A208.00 208.00 0 0 1 422.12 381.18" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M397.86 408.12 A208.00 208.00 0 0 1 114.14 408.12" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M89.88 381.18 A208.00 208.00 0 0 1 49.14 277.74" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M49.14 234.26 A208.00 208.00 0 0 1 89.88 130.82" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M137.73 115.05 A184.00 184.00 0 0 1 374.27 115.05" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M408.54 153.11 A184.00 184.00 0 0 1 438.99 236.77" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M438.99 275.23 A184.00 184.00 0 0 1 408.54 358.89" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M374.27 396.95 A184.00 184.00 0 0 1 137.73 396.95" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M103.46 358.89 A184.00 184.00 0 0 1 73.01 275.23" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M73.01 236.77 A184.00 184.00 0 0 1 103.46 153.11" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M256.00 100.00 A156.00 156.00 0 0 1 366.31 145.69" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M256.00 412.00 A156.00 156.00 0 0 1 100.00 256.00" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M130.00 256.00 A126.00 126.00 0 0 1 238.46 131.23" stroke="#007BB5" stroke-width="16" stroke-linecap="butt" />
+  <path d="M256.00 130.00 A126.00 126.00 0 0 1 333.57 156.71" stroke="#007BB5" stroke-width="16" stroke-linecap="butt" />
+  <path d="M355.29 178.43 A126.00 126.00 0 0 1 269.17 381.31" stroke="#007BB5" stroke-width="16" stroke-linecap="butt" />
+  <path d="M256.00 382.00 A126.00 126.00 0 0 1 178.43 355.29" stroke="#007BB5" stroke-width="16" stroke-linecap="butt" />
+  <path d="M149.15 322.77 A126.00 126.00 0 0 1 130.69 269.17" stroke="#007BB5" stroke-width="16" stroke-linecap="butt" />
+  <path d="M256.00 158.00 A98.00 98.00 0 1 1 158.00 256.00" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M188.37 263.11 A68.00 68.00 0 0 1 267.81 189.03" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M311.01 216.03 A68.00 68.00 0 0 1 277.01 320.67" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M210.50 306.53 A68.00 68.00 0 0 1 190.02 272.45" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M256.00 158.00 L256.00 48.00" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M256.00 354.00 L256.00 464.00" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M158.00 256.00 L34.00 256.00" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M354.00 256.00 L478.00 256.00" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M166.90 166.90 L108.92 108.92" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M366.31 145.69 L403.08 108.92" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M345.10 345.10 L403.08 403.08" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M166.90 345.10 L108.92 403.08" stroke="#007BB5" stroke-width="9" stroke-linecap="butt" />
+  <path d="M173.24 133.30 L162.06 116.72" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M193.45 121.87 L185.00 103.74" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M215.21 113.73 L209.69 94.51" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M237.96 109.10 L235.53 89.25" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M111.23 225.23 L91.67 221.07" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M117.83 202.96 L99.16 195.79" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M127.83 182.00 L110.51 172.00" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M402.18 279.15 L421.93 282.28" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M396.76 301.73 L415.78 307.91" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M387.87 323.19 L405.69 332.27" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M342.99 375.73 L354.75 391.91" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M323.19 387.87 L332.27 405.69" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M301.73 396.76 L307.91 415.78" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <path d="M279.15 402.18 L282.28 421.93" stroke="#007BB5" stroke-width="7" stroke-linecap="butt" />
+  <circle cx="256" cy="256" r="28" fill="#F08700" />
+</svg>

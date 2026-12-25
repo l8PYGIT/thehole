@@ -15,7 +15,10 @@
     <img src="https://img.shields.io/github/v/release/theholecore/thehole?style=flat-square&color=007BB5&label=release" alt="Latest Release">
   </a>
   <a href="https://github.com/theholecore/thehole/actions/workflows/rustops.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/theholecore/thehole/rustops.yml?branch=codex%2Fworker-ingress&style=flat-square&label=ci" alt="RustOps CI">
+    <img src="https://img.shields.io/github/actions/workflow/status/theholecore/thehole/rustops.yml?branch=master&style=flat-square&label=ci" alt="RustOps CI">
+  </a>
+  <a href="https://theholecore.github.io">
+    <img src="https://img.shields.io/badge/docs-theholecore.github.io-007BB5?style=flat-square" alt="Official Documentation">
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/github/license/theholecore/thehole?style=flat-square&color=6E6E6E" alt="AGPL-3.0 License">
@@ -35,7 +38,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README-fa.md">فارسی</a>
+  <strong>English</strong> · <a href="README-fa.md">فارسی</a> · <a href="https://theholecore.github.io">Website &amp; Docs</a> · <a href="https://github.com/theholecore/thehole/releases">Releases</a>
 </p>
 
 ---
@@ -90,8 +93,8 @@ flowchart LR
 
 - **Managed SQLite Ledger (`THEHOLE_LEDGER`):** Reserving quota before forwarding and confirming accepted bytes after write ensures crash-safe accounting. Unsettled bytes stay separate from confirmed usage. Policy succession is tracked per node and fails closed on replay or divergence.
 - **Official REALITY Worker (`thehole-reality`):** Build with Go 1.27 via `bash packaging/reality/build.sh` before packaging. The core passes accepted raw TCP connections over a private Unix socket with zero extra listening ports.
-- **XHTTP Split-IP (`xhttp-pair`):** Upload and download legs can be separated across two servers over authenticated HTTP/2 with verified TLS or REALITY. See the [Gozar Split-IP guide](https://github.com/theholecore/gozar/blob/codex/worker-ingress/docs/split-ip.md).
-- **Cloudflare Worker over WSS:** Optional `worker-ws` transport authenticating the relay with `THEHOLE_WORKER_TOKEN`. See [Gozar worker/README.md](https://github.com/theholecore/gozar/blob/codex/worker-ingress/worker/README.md).
+- **XHTTP Split-IP (`xhttp-pair`):** Upload and download legs can be separated across two servers over authenticated HTTP/2 with verified TLS or REALITY. See the [Gozar Split-IP guide](https://github.com/theholecore/gozar/blob/master/docs/split-ip.md).
+- **Cloudflare Worker over WSS:** Optional `worker-ws` transport authenticating the relay with `THEHOLE_WORKER_TOKEN`. See [Gozar worker/README.md](https://github.com/theholecore/gozar/blob/master/worker/README.md).
 - **Paired Release:** Download [`v0.2.0`](https://github.com/theholecore/thehole/releases/tag/v0.2.0) for Linux x86_64 and read [RELEASE.md](RELEASE.md) for qualification scope and recovery instructions.
 
 ---
@@ -131,8 +134,11 @@ unshare --user --map-root-user --net bash -c \
 
 ## Documentation
 
+Full bilingual documentation is hosted at **[https://theholecore.github.io](https://theholecore.github.io)** ([فارسی](https://theholecore.github.io/fa/)).
+
 | Document | Description |
 | :--- | :--- |
+| [theholecore.github.io](https://theholecore.github.io) | Official homepage and bilingual (English / Persian RTL) documentation portal |
 | [RUSTOPS.md](RUSTOPS.md) | Container image builds, private networking, and RustOps stack deployment |
 | [RELEASE.md](RELEASE.md) | Managed ledger setup, accounting recovery, REALITY worker, and qualification limits |
 | [docs/architecture.md](docs/architecture.md) | Workspace crate architecture and data-plane invariants |

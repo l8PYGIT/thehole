@@ -22,8 +22,10 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 license = "AGPL-3.0-only"
-authors = ["Zurvan Contributors"]
-repository = "https://github.com/zurvan-proxy/zurvan"
+authors = ["theholecore Contributors"]
+homepage = "https://theholecore.github.io"
+documentation = "https://theholecore.github.io/docs/core/overview"
+repository = "https://github.com/theholecore/thehole"
 
 [workspace.dependencies]
 zurvan-common = { path = "crates/zurvan-common" }

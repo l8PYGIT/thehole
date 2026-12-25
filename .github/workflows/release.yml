@@ -1,12 +1,12 @@
-name: Release Zurvan
+name: Release thehole
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.1)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.1"
+        default: "v0.2.0"
         type: string
       prerelease:
         description: "Mark draft release as prerelease"
@@ -196,7 +196,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
-          name: Zurvan ${{ inputs.tag }}
+          name: thehole ${{ inputs.tag }}
           draft: true
           prerelease: ${{ inputs.prerelease }}
           generate_release_notes: true
