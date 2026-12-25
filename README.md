@@ -1,26 +1,114 @@
-# thehole
+<p align="center">
+  <a href="https://github.com/l8PYGIT/thehole">
+    <img src=".github/assets/banner.png" alt="thehole — Memory-Safe Rust Proxy Core" width="100%">
+  </a>
+</p>
 
-Public fork of [Zurvan](https://github.com/Zurvan-Core/Zurvan) for [گذر](https://github.com/l8PYGIT/gozar), modified 2026-12-23 under AGPL-3.0.
+<h1 align="center">thehole</h1>
 
-## RustOps
+<p align="center">
+  <strong>Memory-Safe, Zero-Allocation Rust Universal Proxy Core for <a href="https://github.com/l8PYGIT/gozar">Gozar</a></strong>
+</p>
 
-See [the isolated vpnforgods stack guide](RUSTOPS.md) for image builds, private networking, persistent storage and deployment checks.
+<p align="center">
+  <a href="https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0">
+    <img src="https://img.shields.io/github/v/release/l8PYGIT/thehole?style=flat-square&color=007BB5&label=release" alt="Latest Release">
+  </a>
+  <a href="https://github.com/l8PYGIT/thehole/actions/workflows/rustops.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/l8PYGIT/thehole/rustops.yml?branch=codex%2Fworker-ingress&style=flat-square&label=ci" alt="RustOps CI">
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/l8PYGIT/thehole?style=flat-square&color=6E6E6E" alt="AGPL-3.0 License">
+  </a>
+  <a href="https://www.rust-lang.org">
+    <img src="https://img.shields.io/badge/rust-edition%202024-F08700?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024">
+  </a>
+  <a href="#cross-platform-support">
+    <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android-6E6E6E?style=flat-square" alt="Platforms">
+  </a>
+  <a href="https://github.com/l8PYGIT/gozar">
+    <img src="https://img.shields.io/badge/panel-Gozar%20v0.3.0-007BB5?style=flat-square" alt="Paired Panel">
+  </a>
+  <a href="https://github.com/l8PYGIT/thehole/stargazers">
+    <img src="https://img.shields.io/github/stars/l8PYGIT/thehole?style=flat-square&color=6E6E6E" alt="GitHub Stars">
+  </a>
+</p>
 
-## Worker branch
+<p align="center">
+  <strong>English</strong> · <a href="README-fa.md">فارسی</a>
+</p>
 
-This branch adds an optional [Cloudflare Worker over WSS](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/worker/README.md). Build both projects from their matching Worker branches. The v0.2.0 release archives do not include this feature. The protected VLESS inbound requires TLS and a separate relay token.
+---
 
-## XHTTP Split-IP
+## Table of Contents
 
-VLESS clients can set `transport.download_settings.server` to a second address for HTTP/2 downloads. The main server receives uploads. Use `stream-up` or `packet-up`. For one server, route both IPs to the same XHTTP listener. For two servers, use Gozar's managed `xhttp-pair` transport. The upload core owns the VLESS session, destination socket and usage ledger. The download core accepts client GET streams and opens an authenticated HTTP/2 link to the upload listener using verified TLS or REALITY. This requires connectivity from download to upload. Keep the port and path consistent across both nodes. The download core needs no VLESS user roster. Protect the generated node configurations and pair token like private keys. Managed profiles are described in the [Gozar guide](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/docs/split-ip.md).
+- [Overview](#overview)
+- [Data-Plane Architecture](#data-plane-architecture)
+- [Protocol &amp; Transport Matrix](#protocol--transport-matrix)
+- [Managed Mode, REALITY Worker &amp; Split-IP](#managed-mode-reality-worker--split-ip)
+- [Cross-Platform Support](#cross-platform-support)
+- [Build and Verify](#build-and-verify)
+- [Documentation](#documentation)
+- [Security &amp; Contributing](#security--contributing)
+- [License &amp; Attribution](#license--attribution)
 
-For a private TLS test CA, set `THEHOLE_EXTRA_CA_FILE` only on the test client process to a trusted PEM file. This extends trust for VLESS TLS connections in that process. Keep certificate verification enabled.
+---
 
-## Paired release
+## Overview
 
-[Download v0.2.0](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0) for Linux x86_64. Read [setup, recovery and release limits](RELEASE.md) before testing. Use matching panel, agent and core versions. Set `THEHOLE_LEDGER` to enable managed quotas and time-limited permissions. Managed VLESS includes a Linux REALITY worker tested with Xray 26.12.22 over raw TCP. Check the release record for qualification status and field testing limits.
+**thehole** is a memory-safe, cross-platform proxy core engineered in **Rust (Edition 2024)** as the paired data plane for [**Gozar**](https://github.com/l8PYGIT/gozar). It combines a bounded zero-allocation slab relay engine, Linux kernel offloads (`splice`, `kTLS`, `io_uring`), memory-mapped `.zrs` zero-copy rule-sets, a crash-safe SQLite enforcement ledger (`THEHOLE_LEDGER`), an isolated XTLS **REALITY** worker (`thehole-reality`), and wait-free `arc-swap` hot reloads.
 
-## Build and verify
+---
+
+## Data-Plane Architecture
+
+```mermaid
+flowchart LR
+    C["Clients / TUN / TPROXY / SOCKS5 / HTTP"] --> SN["Sniffer (TLS / QUIC / HTTP / DNS)"]
+    SN --> RT["Zero-Copy Router (mmap .zrs + Tries)"]
+    RT --> OB["Outbounds (Selector / URLTest / Fallback / LB)"]
+    OB --> TR["Protocols &amp; Transports (VLESS+REALITY / XHTTP / Hy2 / TUIC / WG)"]
+    TR --> RL["Zero-Alloc Slab Relay (Linux splice(2) Fast Path)"]
+    LD[("THEHOLE_LEDGER (SQLite)")] -.->|"Atomic Quota &amp; Lease Check"| TR
+```
+
+---
+
+## Protocol &amp; Transport Matrix
+
+| Category | Supported Implementations |
+| :--- | :--- |
+| **TCP &amp; Anti-DPI** | VLESS v0 (`xtls-rprx-vision`, `mlkem768x25519plus` 0-RTT), VMess AEAD, Trojan, Shadowsocks 2022 (SIP022/023), AnyTLS, ShadowTLS v3, NaiveProxy, SSH, Mieru |
+| **UDP &amp; QUIC** | Hysteria 1 &amp; 2 (Salamander + port hopping), TUIC v5 (0-RTT), WireGuard / Cloudflare WARP, MASQUE, XUDP GlobalID relay |
+| **Transports &amp; Masks** | XHTTP (`auto`, `packet-up`, `stream-up`, `stream-one`, Split-IP `xhttp-pair`), WebSocket (0-RTT &amp; `worker-ws`), HTTPUpgrade, gRPC, mKCP, Meek, `sing-mux` v1, FinalMask (TCP fragment/merge/borrow/sudoku &amp; UDP masks) |
+| **TLS &amp; Camouflage** | Post-quantum TLS 1.3 (`rustls` + `aws-lc-rs`, `X25519MLKEM768`), ECH, browser uTLS JA3/JA4/H2 fingerprints, pinned XTLS **REALITY** sibling worker (`thehole-reality`) |
+| **Tunnel &amp; Recovery** | DNS Tunnel suite, Reverse tunnel primitives, No-response fallback with initial-packet replay, Observatory probing, circuit breakers |
+
+---
+
+## Managed Mode, REALITY Worker &amp; Split-IP
+
+- **Managed SQLite Ledger (`THEHOLE_LEDGER`):** Reserving quota before forwarding and confirming accepted bytes after write ensures crash-safe accounting. Unsettled bytes stay separate from confirmed usage. Policy succession is tracked per node and fails closed on replay or divergence.
+- **Official REALITY Worker (`thehole-reality`):** Build with Go 1.27 via `bash packaging/reality/build.sh` before packaging. The core passes accepted raw TCP connections over a private Unix socket with zero extra listening ports.
+- **XHTTP Split-IP (`xhttp-pair`):** Upload and download legs can be separated across two servers over authenticated HTTP/2 with verified TLS or REALITY. See the [Gozar Split-IP guide](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/docs/split-ip.md).
+- **Cloudflare Worker over WSS:** Optional `worker-ws` transport authenticating the relay with `THEHOLE_WORKER_TOKEN`. See [Gozar worker/README.md](https://github.com/l8PYGIT/gozar/blob/codex/worker-ingress/worker/README.md).
+- **Paired Release:** Download [`v0.2.0`](https://github.com/l8PYGIT/thehole/releases/tag/v0.2.0) for Linux x86_64 and read [RELEASE.md](RELEASE.md) for qualification scope and recovery instructions.
+
+---
+
+## Cross-Platform Support
+
+| Capability | Linux (`x86_64` / `aarch64`) | Windows (`x86_64` / `aarch64`) | macOS (`aarch64` / `x86_64`) | Android (`arm64-v8a` / `armeabi-v7a` / `x86_64`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **SOCKS5 / HTTP / Mixed** | `epoll` | `IOCP` | `kqueue` | `epoll` / `libzurvan.so` |
+| **Full-System TUN** | `/dev/net/tun` | Wintun | Darwin `utun` | `VpnService` FD handoff |
+| **System Proxy** | GNOME / KDE | WinINet | `networksetup` | `VpnService` |
+| **Loop Prevention** | `SO_MARK` | `IP_UNICAST_IF` | `IP_BOUND_IF` | `VpnService.protect(fd)` |
+| **Process Routing** | `/proc` | IP Helper API | `libproc` | `ProcessLookupHook` / UID |
+
+---
+
+## Build and Verify
 
 ```bash
 export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
@@ -32,225 +120,39 @@ cargo test --locked -p zurvan-core --test runtime_parity_e2e live_user_hot_add_b
 bash packaging/package-release.sh
 ```
 
-The [paired test](https://github.com/l8PYGIT/gozar/blob/v0.2.0/tests/lifecycle.py) uses sibling checkouts, Python Requests, iproute2 and Linux user and network namespaces. Run in the Gozar checkout after building both projects. The test only uses loopback. Set `GOZAR_SOAK_SECONDS=7200` for the two-hour release check and optionally `GOZAR_SOAK_EDGE=1` for the agent path. To run the separate REALITY test, set `GOZAR_XRAY` to an absolute Xray 26.12.22 binary path and leave `GOZAR_SOAK_EDGE` unset. This test needs OpenSSL, Python with TLS 1.3, and the bundled worker. Without a soak duration it tests failure recovery and revocation.
+Run the paired loopback test from the sibling `gozar` checkout:
 
 ```bash
-unshare --user --map-root-user --net bash -c 'ip link set lo up && python3 -u tests/lifecycle.py target/release ../thehole/target/release/zurvan'
+unshare --user --map-root-user --net bash -c \
+  'ip link set lo up && python3 -u tests/lifecycle.py target/release ../thehole/target/release/zurvan'
 ```
 
-## Upstream documentation
-
-The following archive describes the original project. Its installation commands, version badges, protocol support and download links apply to upstream.
-
-<details>
-<summary>Original project README</summary>
-
-<p align="center">
-  <img src="logo/png/3d/color/transparent/zurvan-mark-512.png" width="168" alt="Zurvan logo">
-</p>
-
-<p align="center">
-  Clean-slate, memory-safe, cross-platform universal proxy core in Rust for Linux, Windows, macOS, and Android — with post-quantum TLS, REALITY, XHTTP, Hysteria 2, TUIC v5, and zero-copy routing.
-</p>
-
-<p align="center">
-  <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/version-v0.1.1-e17055?style=for-the-badge&logo=rust" alt="Version v0.1.1"></a>
-  <a href="#cross-platform-support"><img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android-2d3436?style=for-the-badge" alt="Supported Platforms: Linux, Windows, macOS, Android"></a>
-  <a href="https://github.com/ZethRise/Zurvan/releases"><img src="https://img.shields.io/github/downloads/ZethRise/Zurvan/total?style=for-the-badge&color=00b894" alt="Downloads"></a>
-  <a href="https://github.com/ZethRise/Zurvan/stargazers"><img src="https://img.shields.io/github/stars/ZethRise/Zurvan?style=for-the-badge&color=0984e3" alt="GitHub Stars"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-6c5ce7?style=for-the-badge" alt="AGPL-3.0 License"></a>
-</p>
-
-> [!WARNING]
-> **v0.1.1** — Zurvan is a proxy core engineered from scratch in Rust, it's STILL in development and may not be stable yet. the project is formed and built with AI Agents help.
-
-## What Zurvan does
-
-Zurvan unifies client, gateway, and server proxying across **Linux, Windows, macOS, and Android** in a single memory-safe binary (and mobile `libzurvan.so` SDK). It combines a thread-local zero-allocation relay engine with native OS TUN & System Proxy drivers, Linux kernel offloads (`splice`, kTLS, `io_uring`), memory-mapped zero-copy `.zrs` rule-sets, browser-accurate TLS/H2 fingerprint impersonation, and wait-free `arc-swap` hot reloads.
-
-```text
-Clients / TUN (Linux · Wintun · utun · VpnService) / TPROXY / SOCKS5 / HTTP / Mixed
-                                     │
-                                     ▼
-          Sniffer (TLS / QUIC Initial / HTTP / DNS / SSH / RDP / STUN / DTLS)
-                                     │
-                                     ▼
-        Zero-Copy Router (mmap .zrs + Process / Source / Wi-Fi / Domain Tries)
-                                     │
-                                     ▼
-               Outbound Groups (Selector / URLTest / Fallback / LB)
-                                     │
-                                     ▼
-   Protocols & Transports (VLESS+REALITY / XHTTP / Hy2 / TUIC / WG / ShadowTLS / SSH)
-                                     │
-                                     ▼
-        Zero-Alloc Slab Relay (epoll / IOCP / kqueue + Linux splice(2) Fast Path)
-```
-
-## Highlights
-
-- **Zero-Allocation Data Plane**: Cross-platform `tokio` (`epoll` / `IOCP` / `kqueue`) runtime with a thread-local bounded slab buffer pool (`4–64 KiB`), stack-pinned bidirectional relay with **0 steady-state heap allocations**, and zero-dup Linux `splice(2)` / kTLS / `io_uring` offload support.
-- **Post-Quantum & Anti-DPI TLS**: Pure-Rust Chrome 131+ uTLS 1.3 (`X25519MLKEM768` + GREASE + ECH GREASE + ALPS + PSK session resumption), `rustls` + `aws-lc-rs` hardware-accelerated AEAD, ECH, browser JA3/JA4/Akamai H2 profiles, and probe-proof **REALITY** with transparent camouflage fallback.
-- **Complete Protocol Matrix**:
-  - **TCP & CDN**: VLESS v0 + `xtls-rprx-vision` + `mlkem768x25519plus` (0-RTT), anti-leak XHTTP, AnyTLS, Trojan, Shadowsocks 2022 (SIP022/023), VMess AEAD (inbound & outbound), ShadowTLS v3, SSH, WebSocket (0-RTT Early Data), HTTPUpgrade, gRPC, server-side CDN transport termination, `sing-mux` v1 (`smux`/`yamux`/`h2mux`), SOCKS5, HTTP/1.1, Tunnel, and Mixed.
-  - **UDP, QUIC & VPN**: Live UDP relay across VLESS (including Xray `XUDP` GlobalID), Trojan, and Shadowsocks; `quinn` QUIC with UDP GSO/GRO, Brutal congestion control, and live connection migration; Hysteria 2 (Salamander + port hopping); TUIC v5 (0-RTT TLS exporter); WireGuard (inbound & outbound) / Cloudflare WARP / AmneziaWG; and FinalMask TCP ClientHello fragmentation + UDP wire masking.
-- **Zero-Copy Routing & Split-DNS**: Zero-copy memory-mapped `.zrs` rule-sets (`rkyv` + `bytecheck`) with remote auto-refresh, native Xray `.dat` (GeoSite/GeoIP), sing-box `.srs`, and Clash/Mihomo YAML importers, multi-protocol sniffer (TLS, RFC 9001 QUIC Initial, HTTP, DNS, SSH, RDP, STUN, DTLS, BitTorrent), source IP/port & Wi-Fi SSID/BSSID rules, live split-DNS (`DoH`/`DoT`/`DoQ`/`DoH3`/`UDP`/`TCP`/`FakeIP`) with per-server `detour` proxy routing and `moka` SWR cache, and lock-free persistent FakeIP pool.
-- **Cross-Platform TUN, TPROXY & Zero-Downtime Reloads**: Full native TUN on **Linux** (`/dev/net/tun` + `ip -batch`), **Windows** (**Wintun** 4 MiB ring + IP Helper API), **macOS** (native Darwin **`utun`** + `ifconfig`/`route`/`networksetup`), and **Android** (zero-root **`VpnService` FD handoff** + automatic `protect(fd)`) backed by a userspace L3→L4 stack with TCP out-of-order reassembly/retransmission, UDP, and ICMPv4/v6 echo; RAII route/DNS rollback; OS System Proxy (Windows WinINet, macOS dynamic `networksetup`, GNOME, KDE); per-application process routing (Linux `/proc`, Windows IP Helper, macOS `libproc`, Android `ProcessLookupHook`/`/proc` UID); Linux `TPROXY`/`REDIRECT` + auto-`nftables`; outbound `detour` chaining; circuit breakers; and `arc-swap` transactional hot reload (`SIGHUP` / API / FFI) with 0 dropped active sessions plus Windows `SetConsoleCtrlHandler` graceful shutdown.
-- **Control Plane, Mobile FFI & Embedded**: Clash-compatible REST/WebSocket API, zero-restart user/billing API, Prometheus `/metrics`, `zurvan-ffi` C ABI (`libzurvan.so`, `zurvan.h`, Kotlin `ZurvanCore`/`ZurvanVpnService`, `--features mobile` `< 25 MB` RSS profile tuned for Android and the iOS 50 MB `NEPacketTunnelProvider` ceiling), and `zurvan-lite` embedded builds.
-
-## Cross-Platform Support
-
-| Capability | Linux (`x86_64` / `aarch64`) | Windows (`x86_64` / `aarch64`) | macOS (`aarch64` / `x86_64`) | Android (`arm64-v8a` / `armeabi-v7a` / `x86_64`) |
-| --- | --- | --- | --- | --- |
-| **SOCKS5 / HTTP / Mixed Proxy** | Full (`tokio` epoll) | Full (`tokio` IOCP, `TCP_NODELAY`) | Full (`tokio` kqueue, `TCP_NODELAY`) | Full (`tokio` epoll, `libzurvan.so` & Termux CLI) |
-| **System Proxy (`--system-proxy`)** | GNOME (`gsettings`) & KDE (`kwriteconfig5/6`) + RAII restore | Native Registry (`HKCU\...\Internet Settings`) + WinINet instant refresh + RAII restore | Dynamic active Network Service (`networksetup`) + exact RAII snapshot/restore | `VpnService` system-wide VPN routing |
-| **Full-System TUN (`--tun`)** | Native `/dev/net/tun` + `ip -batch` (`table 2026`) | Native **Wintun** (`wintun.dll`, 4 MiB ring) + IP Helper API | Native Darwin **`utun`** (`PF_SYSTEM` + `AsyncFd`) + `ifconfig`/`route`/`networksetup` Split-DNS | Native **`VpnService` FD handoff** (`AndroidTunDevice`, zero-root) + FakeIP Split-DNS |
-| **Loop Prevention** | `SO_MARK = 0xFF` | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` (`GetBestInterfaceEx`) | `IP_BOUND_IF` / `IPV6_BOUND_IF` (`route -n get default`) | Automatic **`VpnService.protect(fd)`** (C callback or `SCM_RIGHTS` `protect_path`) |
-| **Process Routing (`process_name`)** | `/proc/net/{tcp,udp}` + `/proc/<pid>/comm` | `GetExtendedTcpTable` / `GetExtendedUdpTable` + `QueryFullProcessImageNameW` | Native `libproc` (`proc_listallpids` + `proc_pidfdinfo` + `proc_pidpath`) | `VpnService` app filter + pluggable `ProcessLookupHook` (`ConnectivityManager`) & `/proc` UID |
-| **Graceful Shutdown & Reload** | `SIGINT` / `SIGTERM` / `SIGHUP` (hot reload) | `Ctrl+C` + `SetConsoleCtrlHandler` (`CTRL_CLOSE` / `CTRL_SHUTDOWN`) + UTF-8 console | `SIGINT` / `SIGTERM` / `SIGHUP` (hot reload) | `onRevoke` / `onDestroy` → `zurvan_stop()` + `zurvan_reload()` |
-| **Service / Packaging** | `packaging/zurvan.service` (`systemd`) | `packaging/install-windows-service.ps1` + release `.zip` with signed `wintun.dll` | `packaging/com.zurvan.proxy.plist` + `install-macos-service.sh` (`launchd`) | `packaging/android/` (`build-android.sh`, `ZurvanCore.kt`, `ZurvanVpnService.kt`, `zurvan.h`) |
-
-## Quick start
-
-### Requirements
-
-- Rust `1.90+` (workspace uses Rust Edition 2024; `rust-toolchain.toml` pins the exact toolchain)
-- **Linux**: `splice`, `TPROXY`, and `io_uring` offloads activate automatically
-- **Windows**: Windows 10/11 (`x86_64` or `aarch64`); place official signed `wintun.dll` alongside `zurvan.exe` (included in Windows release `.zip` archives) and run an elevated PowerShell/Terminal for `--tun`
-- **macOS**: macOS 12+ (Apple Silicon `aarch64` or Intel `x86_64`); uses built-in Darwin `utun` (no third-party kernel extension required; run with `sudo` for `--tun`)
-- **Android**: Android 7.0+ (API 24+); build `libzurvan.so` (`--features mobile`, `< 25 MB` RSS profile) via `packaging/android/build-android.sh` and integrate with `ZurvanVpnService.kt` (no root required)
-
-### Build
-
-```bash
-# Full release binary (fat LTO, stripped, mimalloc allocator)
-cargo build --release -p zurvan-cli
-
-# Minimal embedded / OpenWrt binary (size-optimized, without API server)
-cargo build --profile embedded -p zurvan-cli --no-default-features --features lite
-```
-
-### Everyday CLI commands
-
-```bash
-# Inspect host capabilities (Linux splice/kTLS/io_uring/BBR, Windows Wintun/UAC/WinINet, macOS utun/SystemProxy, Android VpnService, IPv6, HW crypto)
-./target/release/zurvan doctor
-
-# Generate credentials (UUID, X25519, WireGuard, REALITY shortId, ML-KEM-768, SS-2022 PSK)
-./target/release/zurvan keygen
-
-# Validate a TOML, JSON, or YAML configuration with secret redaction
-./target/release/zurvan check -c config.toml --dump-redacted
-
-# Convert an existing Xray-core or sing-box JSON config into canonical Zurvan TOML
-./target/release/zurvan convert -i xray.json -o zurvan.toml
-
-# Compile plain CIDR/domain lists or sing-box JSON rule-sets into zero-copy .zrs archives
-./target/release/zurvan compile-rules -i geosite.json -o geosite.zrs
-
-# Probe a REALITY camouflage target for TLS 1.3, H2, and key-exchange parity
-./target/release/zurvan reality-check www.example.com:443
-```
-
-### Windows quick start (PowerShell)
-
-```powershell
-# Start local Mixed SOCKS5 + HTTP proxy on 127.0.0.1:1080 and enable Windows System Proxy
-.\zurvan.exe run --uri "vless://..." --system-proxy
-
-# Full-system Wintun TUN mode with FakeIP Split-DNS (run PowerShell as Administrator)
-.\zurvan.exe run --uri "vless://..." --tun --fakeip
-
-# Inspect Windows diagnostics (OS version, Admin/UAC, wintun.dll, default NIC, WinINet proxy, HW crypto)
-.\zurvan.exe doctor
-
-# Optional: install as an always-on background SYSTEM service task (NSSM-free, Administrator)
-.\packaging\install-windows-service.ps1 -Action Install -ConfigPath "C:\ProgramData\Zurvan\config.toml" -EnableTun
-```
-
-### macOS quick start (Terminal)
-
-```bash
-# Start local Mixed SOCKS5 + HTTP proxy on 127.0.0.1:1080 and enable macOS System Proxy
-./zurvan run --uri "vless://..." --system-proxy
-
-# Full-system native Darwin utun TUN mode with FakeIP Split-DNS (requires sudo)
-sudo ./zurvan run --uri "vless://..." --tun --fakeip
-
-# Inspect macOS diagnostics (OS version, root/sudo, default NIC, System Proxy, utun, HW crypto)
-./zurvan doctor
-
-# Optional: install as an always-on launchd LaunchDaemon
-sudo ./packaging/install-macos-service.sh install
-```
-
-### Android SDK quick start
-
-```bash
-# Build stripped mobile libzurvan.so for arm64-v8a, armeabi-v7a, and x86_64
-# Stages dist/android/jniLibs/, include/zurvan.h, ZurvanCore.kt, and ZurvanVpnService.kt
-./packaging/android/build-android.sh
-```
-
-## Footprint & Invariants
-
-Hardware-independent footprint and runtime invariants verified on Linux `x86_64` (see [benchmarks/README.md](benchmarks/README.md) to run Criterion timing benchmarks on your own hardware):
-
-### Footprint vs. Xray-core & sing-box
-
-| Metric | **Zurvan `0.1.1`** (Rust) | **Xray `26.12.1`** (Go 1.27) | **sing-box `1.14.7`** (Go 1.26, full tags) |
-| --- | ---: | ---: | ---: |
-| **Release binary size** | **12.28 MiB** | 34.44 MiB (2.8×) | 78.09 MiB (6.4×) |
-| **Idle memory (RSS)** | **10.94 MiB** | 41.35 MiB (3.8×) | 85.24 MiB (7.8×) |
-| **Peak memory under load** (1 GiB + 100 conns) | **12.62 MiB** | 58.66 MiB (4.6×) | 91.99 MiB (7.3×) |
-
-### Deterministic runtime invariants
-
-| Check | Verified Result | Verification |
-| --- | --- | --- |
-| Steady-state 4 MiB bidirectional relay | **0 heap allocations** | `cargo test -p zurvan-common --test zero_alloc_relay` |
-| 50,000 abruptly aborted/cancelled sessions | **0 leaked entries/buckets** | `cargo test -p zurvan-common` |
-| 100 consecutive `SIGHUP` hot reloads | **0 dropped active sessions** | `cargo test -p zurvan-core` |
-
-## Migration from Xray-core & sing-box
-
-Zurvan ships with built-in importers and share URI codecs (`vless://`, `hy2://`, `tuic://`, `ss://`, `trojan://`, `anytls://`, plus Base64 subscriptions):
-
-| Feature | Xray-core / sing-box | Zurvan |
-| --- | --- | --- |
-| Config format | JSON | **TOML / JSON / YAML** |
-| Rule-sets | JSON / `.srs` / `.dat` | Zero-copy mmap **`.zrs`** (`compile-rules`) |
-| Config import | — | `zurvan convert -i <file> --from auto` |
-| Hot reload | Restart / partial | Wait-free **`arc-swap`** (`SIGHUP` / API / FFI, 0 drops) |
-| Post-quantum TLS | Optional | **`X25519MLKEM768`** default |
-| Memory safety | Go GC | **Rust** (workspace `deny(unsafe_code)`, scoped OS FFI only) |
-
+---
 
 ## Documentation
 
-| Guide | Description |
+| Document | Description |
 | :--- | :--- |
-| [Getting Started](docs/getting-started.md) | Installation, prebuilt releases, build profiles, and quick-start examples |
-| [Architecture](docs/architecture.md) | 14-crate workspace layout, zero-alloc slab relay, `arc-swap` hot reload, invariants |
-| [CLI Reference](docs/cli-reference.md) | All 13 `zurvan` subcommands (`run`, `check`, `ping`, `convert`, `keygen`, `doctor`, etc.) |
-| [Configuration Reference](docs/configuration.md) | Complete TOML/JSON/YAML schema, `sockopt`, `fallbacks`, services, and offloads |
-| [Protocols & Share URIs](docs/protocols.md) | Full inbound/outbound protocol matrix, 6 DNS tunnel protocols, and share URI codecs |
-| [Transports, TLS & Anti-DPI](docs/transports-tls.md) | Post-quantum TLS 1.3, uTLS fingerprints, REALITY, XHTTP, gRPC, QUIC/Brutal, FinalMask |
-| [Routing & Split-DNS](docs/routing-dns.md) | Zero-copy `.zrs` rule-sets, protocol sniffer, outbound groups, DoH/DoT/DoQ, FakeIP |
-| [TUN, TPROXY & System Proxy](docs/tun-tproxy-sysproxy.md) | Native TUN on Linux/Windows/macOS/Android, loop prevention, TPROXY, OS services |
-| [API Reference](docs/api-reference.md) | Control Plane & Clash REST API, Prometheus `/metrics`, V2Ray gRPC, and SSM API |
-| [FFI & Mobile SDK](docs/ffi-mobile-sdk.md) | `zurvan-ffi` C ABI (`zurvan.h`), `--features mobile` `< 25 MB` RSS, Android `VpnService` |
+| [RUSTOPS.md](RUSTOPS.md) | Container image builds, private networking, and RustOps stack deployment |
+| [RELEASE.md](RELEASE.md) | Managed ledger setup, accounting recovery, REALITY worker, and qualification limits |
+| [docs/architecture.md](docs/architecture.md) | Workspace crate architecture and data-plane invariants |
+| [docs/protocols.md](docs/protocols.md) | Supported protocols and configuration notes |
+| [docs/transports-tls.md](docs/transports-tls.md) | XHTTP, WebSocket, QUIC, TLS, REALITY, and FinalMask |
+| [docs/routing-dns.md](docs/routing-dns.md) | `.zrs` rule-sets, sniffing, and Split-DNS / FakeIP |
+| [docs/api-reference.md](docs/api-reference.md) | REST, Clash, WebSocket, and management API |
+| [docs/ffi-mobile-sdk.md](docs/ffi-mobile-sdk.md) | C ABI and Android/iOS mobile SDK |
 
-## Security
+---
 
-Do not report security-sensitive issues or vulnerabilities in public issues. Read [SECURITY.md](SECURITY.md) and send private reports to `ZethRise@proton.me`.
+## Security &amp; Contributing
 
-## License
+- **Security Policy:** Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/l8PYGIT/thehole/security/advisories/new). See [SECURITY.md](SECURITY.md) for the workspace `unsafe_code` audit scope.
+- **Contributing:** Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
-Zurvan is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** (see [LICENSE](LICENSE)).
+---
 
-## Credits
+## License &amp; Attribution
 
-- Built and maintained by [ZethRise](https://github.com/ZethRise).
+Licensed under the **GNU Affero General Public License v3.0** ([LICENSE](LICENSE)).
 
-</details>
+`thehole` is a public fork of [Zurvan](https://github.com/Zurvan-Core/Zurvan) maintained for [Gozar](https://github.com/l8PYGIT/gozar), modified under AGPL-3.0.

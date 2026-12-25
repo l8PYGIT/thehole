@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a reproducible bug in thehole core, transports, or REALITY worker
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Configure ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: thehole & peer client/panel versions
+      placeholder: e.g. thehole v0.2.0 (72b336c), Gozar v0.3.0, Xray 26.12.22
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Redacted config & doctor output
+      description: Remove all private keys, tokens, UUIDs, and real domains before posting.
+      render: shell

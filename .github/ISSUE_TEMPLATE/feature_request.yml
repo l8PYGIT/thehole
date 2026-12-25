@@ -1,0 +1,32 @@
+name: Feature Request
+description: Propose a focused protocol, transport, performance, or core improvement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What real protocol, performance, or anti-censorship gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Describe affected crates and wire/config impact.
+    validations:
+      required: true
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Primary crate area
+      options:
+        - zurvan-proto (Protocols)
+        - zurvan-transport (XHTTP / FinalMask / QUIC / Mux)
+        - zurvan-tls (TLS / REALITY / uTLS / ECH)
+        - zurvan-net (Offloads / Socket Options)
+        - zurvan-core / zurvan-api (Ledger / Routing / API)
+        - zurvan-tun / zurvan-ffi
+    validations:
+      required: true
