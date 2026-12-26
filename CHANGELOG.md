@@ -2,6 +2,12 @@
 
 All notable changes to Zurvan are documented in this file.
 
+## Unreleased
+
+- Split XHTTP clients can use distinct endpoints, TLS or REALITY identities, HTTP/2 connection pools and request padding on each leg. Native TOML and VLESS URI imports preserve the leg settings.
+- Managed download nodes can forward authenticated requests to the upload path using `peer.path`. Existing configurations default to the local path.
+- Added checks for [split transport settings](docs/transports-tls.md#split-xhttp-over-http2), pool limits and payload delivery. Release qualification remains open.
+
 ## [0.1.1] - 2026-12-22
 
 Core hardening, protocol/transport audit remediation, zero-copy VLESS/splice performance and memory optimizations, community fixes, and AGPL-3.0 documentation updates:

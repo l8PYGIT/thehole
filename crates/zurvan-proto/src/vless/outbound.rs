@@ -17,8 +17,9 @@ use zurvan_tls::{
     UtlsClientOptions, parse_short_id_hex,
 };
 use zurvan_transport::{
-    AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, TcpHttpHeaderConfig,
-    TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, XhttpMode, httpupgrade_connect,
+    GrpcH2Stream, HttpUpgradeConfig, TcpHttpHeaderConfig, TcpHttpHeaderStream, WsConfig, WsStream,
+    XhttpMode, httpupgrade_connect,
+    xhttp::{XhttpLeg, XhttpOptions},
 };
 
 use crate::vless::codec::{
@@ -31,11 +32,13 @@ use crate::vless::xray_enc::{XrayVlessEncConfig, XrayVlessEncStream};
 pub enum VlessSecurity {
     None,
     Tls {
+        fingerprint: BrowserProfile,
         server_name: String,
         alpn: Vec<String>,
         insecure: bool,
     },
     Reality {
+        fingerprint: BrowserProfile,
         server_name: String,
         public_key_b64: String,
         short_id_hex: String,
@@ -81,7 +84,9 @@ pub struct VlessOutboundConfig {
     pub connect_timeout: Duration,
 }
 
+#[derive(Clone)]
 pub struct VlessOutbound {
+    xhttp: XhttpOptions,
     config: VlessOutboundConfig,
     download: Option<Box<Self>>,
     max_post: Option<usize>,
@@ -107,7 +112,12 @@ impl VlessOutbound {
 
         match &config.security {
             VlessSecurity::None => {}
-            VlessSecurity::Tls { alpn, insecure, .. } => {
+            VlessSecurity::Tls {
+                alpn,
+                insecure,
+                fingerprint,
+                ..
+            } => {
                 let opts = match &config.transport {
                     VlessTransport::Ws { .. }
                     | VlessTransport::TcpHttp { .. }
@@ -141,7 +151,9 @@ impl VlessOutbound {
                         }
                     }
                 };
-                let mut client = UtlsClient::new(opts).with_insecure(*insecure);
+                let mut client = UtlsClient::new(opts)
+                    .with_fingerprint(*fingerprint)
+                    .with_insecure(*insecure);
                 if let Some(file) = std::env::var_os("THEHOLE_EXTRA_CA_FILE") {
                     client = client.with_custom_ca_pem(std::fs::read(file)?);
                 }
@@ -151,6 +163,7 @@ impl VlessOutbound {
                 server_name,
                 public_key_b64,
                 short_id_hex,
+                fingerprint,
             } => {
                 let decoded = URL_SAFE_NO_PAD
                     .decode(public_key_b64.trim())
@@ -171,7 +184,7 @@ impl VlessOutbound {
                     server_name: server_name.clone(),
                     public_key: server_public_key,
                     short_id,
-                    fingerprint: BrowserProfile::ChromeLatest,
+                    fingerprint: *fingerprint,
                     handshake_timeout: Duration::from_secs(10),
                 }));
             }
@@ -185,6 +198,7 @@ impl VlessOutbound {
         Ok(Self {
             config,
             download: None,
+            xhttp: XhttpOptions::default(),
             max_post: None,
             utls_client,
             reality_client,
@@ -210,6 +224,58 @@ impl VlessOutbound {
         self.max_post = max_post;
         self.download = download.map(Self::new).transpose()?.map(Box::new);
         Ok(self)
+    }
+
+    #[must_use]
+    pub fn with_xhttp_options(
+        mut self,
+        upload: XhttpOptions,
+        download: Option<XhttpOptions>,
+    ) -> Self {
+        self.xhttp = upload;
+        if let (Some(endpoint), Some(options)) = (&mut self.download, download) {
+            endpoint.xhttp = options;
+        }
+        self
+    }
+
+    async fn xhttp_leg(&self) -> Result<XhttpLeg> {
+        let VlessTransport::Xhttp { path, host, .. } = &self.config.transport else {
+            return Err(ZurvanError::Protocol("invalid XHTTP leg".into()));
+        };
+        let fallback = match &self.config.security {
+            VlessSecurity::Tls { server_name, .. } | VlessSecurity::Reality { server_name, .. }
+                if !server_name.is_empty() =>
+            {
+                server_name
+            }
+            _ => &self.config.server,
+        };
+        let host = host
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback);
+        let endpoint = std::sync::Arc::new(self.clone());
+        XhttpLeg::dial(
+            host,
+            path,
+            &self.xhttp,
+            std::sync::Arc::new(move || {
+                let endpoint = endpoint.clone();
+                Box::pin(async move { Ok(endpoint.connect_endpoint().await?.0) })
+            }),
+        )
+        .await
+    }
+
+    async fn connect_xhttp(&self, mode: XhttpMode) -> Result<BoxedStream> {
+        let (upload, download) = tokio::try_join!(self.xhttp_leg(), async {
+            match &self.download {
+                Some(dl) => Ok(Some(dl.xhttp_leg().await?)),
+                None => Ok(None),
+            }
+        })?;
+        upload.connect(download, mode, self.max_post).await
     }
 
     pub(super) async fn connect_endpoint(
@@ -271,83 +337,62 @@ impl VlessOutbound {
         Duration,
     )> {
         let t0 = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
-        let ((secured, tls_bypass, t_tcp), download) =
-            tokio::try_join!(self.connect_endpoint(), async {
-                match &self.download {
-                    Some(dl) => Ok(Some((dl, dl.connect_endpoint().await?.0))),
-                    None => Ok(None),
-                }
-            })?;
-        let t_tls = t0.map_or(Duration::ZERO, |t| t.elapsed());
-
-        let transport_stream: BoxedStream = match &self.config.transport {
-            VlessTransport::Raw => secured,
-            VlessTransport::Ws { path, host } => {
-                let ws_cfg = WsConfig {
-                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
-                    path: path.clone(),
-                    use_tls: !matches!(self.config.security, VlessSecurity::None),
-                    ..WsConfig::default()
+        let (transport_stream, tls_bypass, t_tcp, t_tls) =
+            if let VlessTransport::Xhttp { mode, .. } = &self.config.transport {
+                let stream = tokio::time::timeout(
+                    self.config.connect_timeout,
+                    self.connect_xhttp(XhttpMode::parse(mode.as_deref())),
+                )
+                .await
+                .map_err(|_| ZurvanError::Timeout {
+                    operation: "XHTTP handshake",
+                    duration: self.config.connect_timeout,
+                })??;
+                (
+                    stream,
+                    None,
+                    Duration::ZERO,
+                    t0.map_or(Duration::ZERO, |t| t.elapsed()),
+                )
+            } else {
+                let (secured, tls_bypass, t_tcp) = self.connect_endpoint().await?;
+                let t_tls = t0.map_or(Duration::ZERO, |t| t.elapsed());
+                let stream: BoxedStream = match &self.config.transport {
+                    VlessTransport::Raw => secured,
+                    VlessTransport::Ws { path, host } => {
+                        let ws_cfg = WsConfig {
+                            host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                            path: path.clone(),
+                            use_tls: !matches!(self.config.security, VlessSecurity::None),
+                            ..WsConfig::default()
+                        };
+                        Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
+                    }
+                    VlessTransport::TcpHttp { path, host } => {
+                        let cfg = TcpHttpHeaderConfig {
+                            host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                            path: path.clone(),
+                        };
+                        Box::new(TcpHttpHeaderStream::new(secured, &cfg))
+                    }
+                    VlessTransport::HttpUpgrade { path, host } => {
+                        let hu_cfg = HttpUpgradeConfig {
+                            host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                            path: path.clone(),
+                            ..HttpUpgradeConfig::default()
+                        };
+                        Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
+                    }
+                    VlessTransport::Grpc { service_name, host } => {
+                        let h = host.as_deref().unwrap_or(&self.config.server);
+                        Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
+                    }
+                    VlessTransport::Xhttp { .. } => {
+                        return Err(ZurvanError::Protocol("invalid XHTTP transport".into()));
+                    }
                 };
-                Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
-            }
-            VlessTransport::TcpHttp { path, host } => {
-                let cfg = TcpHttpHeaderConfig {
-                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
-                    path: path.clone(),
-                };
-                Box::new(TcpHttpHeaderStream::new(secured, &cfg))
-            }
-            VlessTransport::HttpUpgrade { path, host } => {
-                let hu_cfg = HttpUpgradeConfig {
-                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
-                    path: path.clone(),
-                    ..HttpUpgradeConfig::default()
-                };
-                Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
-            }
-            VlessTransport::Grpc { service_name, host } => {
-                let h = host.as_deref().unwrap_or(&self.config.server);
-                Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
-            }
-            VlessTransport::Xhttp { path, host, mode } => {
-                let h = host.as_deref().unwrap_or(&self.config.server);
-                let pad = AdaptivePaddingProfile::default();
-                let xmode = XhttpMode::parse(mode.as_deref());
-                if let Some((endpoint, down)) = download {
-                    let VlessTransport::Xhttp {
-                        path: dl_path,
-                        host: dl_host,
-                        ..
-                    } = &endpoint.config.transport
-                    else {
-                        return Err(ZurvanError::Protocol("invalid download transport".into()));
-                    };
-                    tokio::time::timeout(
-                        self.config.connect_timeout,
-                        XhttpH2Stream::connect_split_io(
-                            secured,
-                            down,
-                            h,
-                            path,
-                            dl_host.as_deref().unwrap_or(&endpoint.config.server),
-                            dl_path,
-                            xmode,
-                            &pad,
-                            self.max_post,
-                        ),
-                    )
-                    .await
-                    .map_err(|_| ZurvanError::Timeout {
-                        operation: "XHTTP split handshake",
-                        duration: self.config.connect_timeout,
-                    })??
-                } else {
-                    XhttpH2Stream::connect_mode(secured, h, path, xmode, &pad, self.max_post)
-                        .await?
-                }
-            }
-        };
+                (stream, tls_bypass, t_tcp, t_tls)
+            };
 
         let transport_stream: BoxedStream = if let Some(enc_cfg) = &self.xray_enc {
             Box::new(XrayVlessEncStream::connect(transport_stream, enc_cfg).await?)

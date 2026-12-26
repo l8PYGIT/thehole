@@ -50,13 +50,13 @@ impl XhttpMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct XmuxConfig {
-    pub max_concurrency: usize,
-    pub max_connections: usize,
-    pub c_max_reuse_times: usize,
-    pub h_max_request_times: usize,
-    pub h_max_reusable_secs: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XmuxConfig<N = usize, S = u64> {
+    pub max_concurrency: N,
+    pub max_connections: N,
+    pub c_max_reuse_times: N,
+    pub h_max_request_times: N,
+    pub h_max_reusable_secs: S,
 }
 
 impl Default for XmuxConfig {
@@ -71,50 +71,114 @@ impl Default for XmuxConfig {
     }
 }
 
+pub type XmuxRanges = XmuxConfig<(u32, u32), (u32, u32)>;
+
+fn sample((min, max): (u32, u32)) -> u32 {
+    rand::thread_rng().gen_range(min..=max.max(min))
+}
+
 #[derive(Debug)]
 struct XmuxEntry {
     sender: h2::client::SendRequest<Bytes>,
     created: Instant,
-    requests: usize,
-    active: Arc<AtomicUsize>,
+    max_age: u64,
+    max_reuse: usize,
+    uses: AtomicUsize,
+    requests_left: AtomicUsize,
+    active: AtomicUsize,
+}
+
+impl XmuxEntry {
+    fn available(&self) -> bool {
+        use futures_util::FutureExt as _;
+
+        (self.max_age == 0 || self.created.elapsed().as_secs() < self.max_age)
+            && self.requests_left.load(Ordering::Acquire) > 0
+            && !matches!(self.sender.clone().ready().now_or_never(), Some(Err(_)))
+    }
+
+    fn reserve_request(&self) -> bool {
+        if !self.available() {
+            return false;
+        }
+        let mut left = self.requests_left.load(Ordering::Acquire);
+        while left > 0 {
+            match self.requests_left.compare_exchange_weak(
+                left,
+                left - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(n) => left = n,
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug)]
 pub struct XmuxLease {
-    sender: h2::client::SendRequest<Bytes>,
-    active: Arc<AtomicUsize>,
+    entry: Arc<XmuxEntry>,
+    released: Arc<tokio::sync::Notify>,
 }
 
 impl Deref for XmuxLease {
     type Target = h2::client::SendRequest<Bytes>;
 
     fn deref(&self) -> &Self::Target {
-        &self.sender
+        &self.entry.sender
     }
 }
 
 impl Drop for XmuxLease {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.entry.active.fetch_sub(1, Ordering::AcqRel);
+        self.released.notify_one();
     }
 }
 
 #[derive(Debug)]
 pub struct XmuxPool {
     config: XmuxConfig,
-    entries: Mutex<Vec<XmuxEntry>>,
+    ranges: Option<XmuxRanges>,
+    entries: Mutex<Vec<Arc<XmuxEntry>>>,
+    released: Arc<tokio::sync::Notify>,
 }
 
 impl XmuxPool {
     pub fn new(config: XmuxConfig) -> Self {
         Self {
             config,
+            ranges: None,
             entries: Mutex::new(Vec::new()),
+            released: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub fn from_ranges(ranges: XmuxRanges) -> Self {
+        let mut pool = Self::new(XmuxConfig {
+            max_connections: sample(ranges.max_connections) as usize,
+            max_concurrency: sample(ranges.max_concurrency) as usize,
+            c_max_reuse_times: 0,
+            h_max_request_times: 0,
+            h_max_reusable_secs: 0,
+        });
+        pool.ranges = Some(ranges);
+        pool
     }
 
     pub const fn config(&self) -> &XmuxConfig {
         &self.config
+    }
+
+    fn lease(&self, entry: &Arc<XmuxEntry>) -> XmuxLease {
+        entry.uses.fetch_add(1, Ordering::Relaxed);
+        entry.active.fetch_add(1, Ordering::AcqRel);
+        XmuxLease {
+            entry: entry.clone(),
+            released: self.released.clone(),
+        }
     }
 
     pub async fn acquire_lease<F, Fut>(&self, dial: F) -> Result<XmuxLease>
@@ -122,55 +186,64 @@ impl XmuxPool {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<h2::client::SendRequest<Bytes>>>,
     {
-        let mut guard = self.entries.lock().await;
-        let max_age = self.config.h_max_reusable_secs;
-        let max_req = self.config.h_max_request_times;
-        let max_reuse = self.config.c_max_reuse_times;
-        guard.retain(|e| {
-            let age_ok = max_age == 0 || e.created.elapsed().as_secs() < max_age;
-            let req_ok = max_req == 0 || e.requests < max_req;
-            let reuse_ok = max_reuse == 0 || e.requests < max_reuse;
-            let in_use = e.active.load(Ordering::Acquire) > 0;
-            in_use || (age_ok && req_ok && reuse_ok)
-        });
-
-        let max_conc = self.config.max_concurrency.max(1);
-        if let Some(entry) = guard
-            .iter_mut()
-            .find(|e| e.active.load(Ordering::Acquire) < max_conc)
-        {
-            let age_ok = max_age == 0 || entry.created.elapsed().as_secs() < max_age;
-            let req_ok = max_req == 0 || entry.requests < max_req;
-            let reuse_ok = max_reuse == 0 || entry.requests < max_reuse;
-            if age_ok && req_ok && reuse_ok {
-                entry.requests += 1;
-                entry.active.fetch_add(1, Ordering::AcqRel);
-                return Ok(XmuxLease {
-                    sender: entry.sender.clone(),
-                    active: Arc::clone(&entry.active),
-                });
+        let pool_size = self.config.max_connections;
+        let stream_limit = self.config.max_concurrency;
+        loop {
+            let notified = self.released.notified();
+            let mut entries = self.entries.lock().await;
+            entries.retain(|e| {
+                (e.max_reuse == 0 || e.uses.load(Ordering::Relaxed) < e.max_reuse) && e.available()
+            });
+            if (stream_limit > 0 || entries.len() >= pool_size)
+                && let Some(entry) = entries
+                    .iter()
+                    .filter(|e| {
+                        stream_limit == 0 || e.active.load(Ordering::Acquire) < stream_limit
+                    })
+                    .min_by_key(|e| e.active.load(Ordering::Acquire))
+            {
+                if entry.reserve_request() {
+                    return Ok(self.lease(entry));
+                }
+                continue;
             }
-        }
+            if pool_size > 0 && entries.len() >= pool_size {
+                drop(entries);
+                notified.await;
+                continue;
+            }
 
-        let max_conns = self.config.max_connections.max(1);
-        drop(guard);
-        let sender = dial().await?;
-        let active = Arc::new(AtomicUsize::new(1));
-        let mut guard = self.entries.lock().await;
-        if guard.len() >= max_conns
-            && let Some(evict_idx) = guard
-                .iter()
-                .position(|e| e.active.load(Ordering::Acquire) == 0)
-        {
-            guard.remove(evict_idx);
+            let sender = dial().await?;
+            let (max_reuse, max_req, max_age) = self.ranges.map_or(
+                (
+                    self.config.c_max_reuse_times,
+                    self.config.h_max_request_times,
+                    self.config.h_max_reusable_secs,
+                ),
+                |r| {
+                    (
+                        sample(r.c_max_reuse_times) as usize,
+                        sample(r.h_max_request_times) as usize,
+                        u64::from(sample(r.h_max_reusable_secs)),
+                    )
+                },
+            );
+            let entry = Arc::new(XmuxEntry {
+                sender,
+                created: Instant::now(),
+                max_age,
+                max_reuse,
+                uses: AtomicUsize::new(0),
+                requests_left: AtomicUsize::new(if max_req == 0 {
+                    usize::MAX
+                } else {
+                    max_req - 1
+                }),
+                active: AtomicUsize::new(0),
+            });
+            entries.push(entry.clone());
+            return Ok(self.lease(&entry));
         }
-        guard.push(XmuxEntry {
-            sender: sender.clone(),
-            created: Instant::now(),
-            requests: 1,
-            active: Arc::clone(&active),
-        });
-        Ok(XmuxLease { sender, active })
     }
 
     pub async fn acquire_or_insert<F, Fut>(&self, dial: F) -> Result<h2::client::SendRequest<Bytes>>
@@ -178,50 +251,7 @@ impl XmuxPool {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<h2::client::SendRequest<Bytes>>>,
     {
-        let mut guard = self.entries.lock().await;
-        let max_age = self.config.h_max_reusable_secs;
-        let max_req = self.config.h_max_request_times;
-        let max_reuse = self.config.c_max_reuse_times;
-        guard.retain(|e| {
-            let age_ok = max_age == 0 || e.created.elapsed().as_secs() < max_age;
-            let req_ok = max_req == 0 || e.requests < max_req;
-            let reuse_ok = max_reuse == 0 || e.requests < max_reuse;
-            let in_use = e.active.load(Ordering::Acquire) > 0;
-            in_use || (age_ok && req_ok && reuse_ok)
-        });
-
-        let max_conc = self.config.max_concurrency.max(1);
-        if let Some(entry) = guard
-            .iter_mut()
-            .find(|e| e.active.load(Ordering::Acquire) < max_conc)
-        {
-            let age_ok = max_age == 0 || entry.created.elapsed().as_secs() < max_age;
-            let req_ok = max_req == 0 || entry.requests < max_req;
-            let reuse_ok = max_reuse == 0 || entry.requests < max_reuse;
-            if age_ok && req_ok && reuse_ok {
-                entry.requests += 1;
-                return Ok(entry.sender.clone());
-            }
-        }
-
-        let max_conns = self.config.max_connections.max(1);
-        drop(guard);
-        let sender = dial().await?;
-        let mut guard = self.entries.lock().await;
-        if guard.len() >= max_conns
-            && let Some(evict_idx) = guard
-                .iter()
-                .position(|e| e.active.load(Ordering::Acquire) == 0)
-        {
-            guard.remove(evict_idx);
-        }
-        guard.push(XmuxEntry {
-            sender: sender.clone(),
-            created: Instant::now(),
-            requests: 1,
-            active: Arc::new(AtomicUsize::new(0)),
-        });
-        Ok(sender)
+        Ok(self.acquire_lease(dial).await?.entry.sender.clone())
     }
 
     pub async fn active_connections(&self) -> usize {
@@ -241,6 +271,7 @@ pub struct DownloadSettings {
 
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptivePaddingProfile {
+    pub range: Option<(u32, u32)>,
     pub small_weight: u8,
 
     pub medium_weight: u8,
@@ -251,6 +282,7 @@ pub struct AdaptivePaddingProfile {
 impl Default for AdaptivePaddingProfile {
     fn default() -> Self {
         Self {
+            range: None,
             small_weight: 55,
             medium_weight: 35,
             max_bytes: 2048,
@@ -260,6 +292,9 @@ impl Default for AdaptivePaddingProfile {
 
 impl AdaptivePaddingProfile {
     pub fn sample_len(&self) -> usize {
+        if let Some(range) = self.range {
+            return (sample(range) as usize).clamp(1, 4096);
+        }
         let mut rng = rand::thread_rng();
         let roll: u8 = rng.gen_range(0..100);
         let raw = if roll < self.small_weight {
@@ -269,7 +304,7 @@ impl AdaptivePaddingProfile {
         } else {
             rng.gen_range(1201..=self.max_bytes.max(1201))
         };
-        raw.min(self.max_bytes)
+        raw.clamp(100, 1000).min(self.max_bytes)
     }
 
     pub fn generate_header_value(&self) -> String {
@@ -535,8 +570,163 @@ impl XhttpSessionRegistry {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct XhttpOptions {
+    pub padding: AdaptivePaddingProfile,
+    pub pool: Option<Arc<XmuxPool>>,
+}
+
+#[derive(Clone)]
+pub struct XhttpLeg {
+    base: String,
+    padding: AdaptivePaddingProfile,
+    sender: h2::client::SendRequest<Bytes>,
+    lease: Option<Arc<XmuxLease>>,
+    refresh: Option<(Arc<XmuxPool>, PeerDial)>,
+    used: bool,
+}
+
+impl std::fmt::Debug for XhttpLeg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XhttpLeg")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl XhttpLeg {
+    fn direct(
+        sender: h2::client::SendRequest<Bytes>,
+        host: &str,
+        path: &str,
+        padding: AdaptivePaddingProfile,
+    ) -> Self {
+        Self {
+            base: format!(
+                "https://{}{}",
+                xhttp_authority(host),
+                normalize_xhttp_path(path)
+            ),
+            padding,
+            sender,
+            lease: None,
+            refresh: None,
+            used: false,
+        }
+    }
+
+    pub async fn dial(
+        host: &str,
+        path: &str,
+        options: &XhttpOptions,
+        dial: PeerDial,
+    ) -> Result<Self> {
+        let Some(pool) = &options.pool else {
+            return Ok(Self::direct(
+                h2_client_handshake(dial().await?).await?,
+                host,
+                path,
+                options.padding,
+            ));
+        };
+        let lease = pool
+            .acquire_lease(|| async { h2_client_handshake(dial().await?).await })
+            .await?;
+        let mut leg = Self::direct(lease.entry.sender.clone(), host, path, options.padding);
+        leg.lease = Some(Arc::new(lease));
+        leg.refresh = Some((pool.clone(), dial));
+        Ok(leg)
+    }
+
+    async fn request(
+        &mut self,
+        method: http::Method,
+        suffix: &str,
+    ) -> Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>)> {
+        if self.used
+            && let Some((pool, dial)) = &self.refresh
+            && !self
+                .lease
+                .as_ref()
+                .is_some_and(|l| l.entry.reserve_request())
+        {
+            self.lease = None;
+            let lease = pool
+                .acquire_lease(|| async { h2_client_handshake(dial().await?).await })
+                .await?;
+            self.sender = lease.entry.sender.clone();
+            self.lease = Some(Arc::new(lease));
+        }
+        self.used = true;
+        let download = method == http::Method::GET;
+        let mut builder = http::Request::builder()
+            .method(method)
+            .uri(format!("{}{suffix}", self.base))
+            .header(
+                "referer",
+                format!(
+                    "{}/?x_padding={}",
+                    self.base,
+                    "X".repeat(self.padding.sample_len())
+                ),
+            )
+            .header("user-agent", XHTTP_UA);
+        if !download {
+            builder = builder.header("content-type", "application/octet-stream");
+        }
+        let request = builder
+            .body(())
+            .map_err(|e| ZurvanError::Protocol(format!("xhttp request: {e}")))?;
+        self.sender
+            .clone()
+            .ready()
+            .await
+            .and_then(|mut ready| ready.send_request(request, download))
+            .map_err(|e| ZurvanError::Protocol(format!("xhttp send: {e}")))
+    }
+
+    pub async fn connect(
+        mut self,
+        download: Option<Self>,
+        mode: XhttpMode,
+        max_post: Option<usize>,
+    ) -> Result<zurvan_common::BoxedStream> {
+        let mode = mode.resolve_h2(download.is_some());
+        if mode == XhttpMode::StreamOne {
+            return Ok(Box::new(XhttpH2Stream::stream_one(self).await?));
+        }
+        let download = download.unwrap_or_else(|| {
+            let leg = self.clone();
+            self.used = true;
+            leg
+        });
+        if mode == XhttpMode::PacketUp {
+            Ok(Box::new(
+                XhttpPacketUpStream::packet_up(self, download, max_post.unwrap_or(1024 * 1024))
+                    .await?,
+            ))
+        } else {
+            Ok(Box::new(XhttpH2Stream::stream_up(self, download).await?))
+        }
+    }
+}
+
+async fn response_body(response: h2::client::ResponseFuture) -> Result<h2::RecvStream> {
+    let response = response
+        .await
+        .map_err(|e| ZurvanError::Protocol(format!("xhttp response: {e}")))?;
+    if !response.status().is_success() {
+        return Err(ZurvanError::Protocol(format!(
+            "xhttp server returned HTTP {}",
+            response.status()
+        )));
+    }
+    Ok(response.into_body())
+}
+
 #[derive(Debug)]
 pub struct XhttpH2Stream {
+    _leases: [Option<Arc<XmuxLease>>; 2],
     send: h2::SendStream<Bytes>,
     recv: h2::RecvStream,
     buffered_in: Bytes,
@@ -549,49 +739,22 @@ impl XhttpH2Stream {
         path: &str,
         padding: &AdaptivePaddingProfile,
     ) -> Result<Self> {
-        let (mut client, conn) = h2::client::handshake(io)
-            .await
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp h2 handshake: {err}")))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        Self::stream_one(XhttpLeg::direct(
+            h2_client_handshake(io).await?,
+            host,
+            path,
+            *padding,
+        ))
+        .await
+    }
 
-        let host = xhttp_authority(host);
-        let norm_path = if path.starts_with('/') {
-            path.to_owned()
-        } else {
-            format!("/{path}")
-        };
-        let x_pad = padding.generate_header_value();
-        let req = http::Request::builder()
-            .method("POST")
-            .uri(format!("https://{host}{norm_path}"))
-            .header("x-padding", x_pad)
-            .header("content-type", "application/octet-stream")
-            .header(
-                "user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-            )
-            .body(())
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp request build: {err}")))?;
-
-        let (resp_fut, send) = client
-            .send_request(req, false)
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp send_request: {err}")))?;
-        let resp = resp_fut
-            .await
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp response: {err}")))?;
-        if !resp.status().is_success() {
-            return Err(ZurvanError::Protocol(format!(
-                "xhttp server returned HTTP {}",
-                resp.status()
-            )));
-        }
-
+    async fn stream_one(mut leg: XhttpLeg) -> Result<Self> {
+        let (response, send) = leg.request(http::Method::POST, "").await?;
         Ok(Self {
             send,
-            recv: resp.into_body(),
+            recv: response_body(response).await?,
             buffered_in: Bytes::new(),
+            _leases: [leg.lease, None],
         })
     }
 
@@ -628,6 +791,7 @@ impl XhttpH2Stream {
         Ok((
             path,
             Self {
+                _leases: [None, None],
                 send,
                 recv,
                 buffered_in: Bytes::new(),
@@ -782,6 +946,7 @@ pub async fn h2_client_handshake<S: zurvan_common::ProxyStream>(
 
 #[derive(Debug)]
 pub struct XhttpPacketUpStream {
+    _download_lease: Option<Arc<XmuxLease>>,
     recv: h2::RecvStream,
     buffered_in: Bytes,
     upload_tx: Option<PollSender<Bytes>>,
@@ -832,40 +997,27 @@ impl XhttpPacketUpStream {
         padding: AdaptivePaddingProfile,
         max_each_post_bytes: usize,
     ) -> Result<Self> {
+        Self::packet_up(
+            XhttpLeg::direct(upload_client, upload_host, upload_path, padding),
+            XhttpLeg::direct(download_client, download_host, download_path, padding),
+            max_each_post_bytes,
+        )
+        .await
+    }
+
+    async fn packet_up(
+        mut upload: XhttpLeg,
+        mut download: XhttpLeg,
+        max_each_post_bytes: usize,
+    ) -> Result<Self> {
         let session_id = generate_session_uuid();
-        let download_host = xhttp_authority(download_host);
-        let dl_base = normalize_xhttp_path(download_path);
-        let up_base = normalize_xhttp_path(upload_path);
-        let dl_uri = format!("https://{download_host}{dl_base}/{session_id}");
-        let dl_req = http::Request::builder()
-            .method("GET")
-            .uri(dl_uri)
-            .header("x-padding", padding.generate_header_value())
-            .header("user-agent", XHTTP_UA)
-            .body(())
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp get request build: {err}")))?;
-
-        let mut ready_dl = download_client
-            .ready()
-            .await
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp dl ready: {err}")))?;
-        let (dl_resp_fut, _) = ready_dl
-            .send_request(dl_req, true)
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp dl send_request: {err}")))?;
-        let dl_resp = dl_resp_fut
-            .await
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp dl response: {err}")))?;
-        if !dl_resp.status().is_success() {
-            return Err(ZurvanError::Protocol(format!(
-                "xhttp download returned HTTP {}",
-                dl_resp.status()
-            )));
-        }
-
+        let (down, _) = download
+            .request(http::Method::GET, &format!("/{session_id}"))
+            .await?;
+        let recv = response_body(down).await?;
         let (upload_tx, mut upload_rx) = mpsc::channel::<Bytes>(64);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
-        let up_host = xhttp_authority(upload_host).into_owned();
         tokio::spawn(async move {
             let mut seq: u64 = 0;
             loop {
@@ -877,21 +1029,11 @@ impl XhttpPacketUpStream {
                         c
                     }
                 };
-                let Ok(mut ready_up) = upload_client.clone().ready().await else {
-                    break;
-                };
-                let uri = format!("https://{up_host}{up_base}/{session_id}/{seq}");
-                let Ok(req) = http::Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .header("x-padding", padding.generate_header_value())
-                    .header("content-type", "application/octet-stream")
-                    .header("user-agent", XHTTP_UA)
-                    .body(())
-                else {
-                    break;
-                };
-                let Ok((resp_fut, mut send)) = ready_up.send_request(req, false) else {
+                let suffix = format!("/{session_id}/{seq}");
+                let Ok((resp_fut, mut send)) = (tokio::select! {
+                    () = task_cancel.cancelled() => return,
+                    res = upload.request(http::Method::POST, &suffix) => res,
+                }) else {
                     break;
                 };
                 if send_h2_data_with_flow_control(&mut send, chunk, true)
@@ -908,7 +1050,8 @@ impl XhttpPacketUpStream {
         });
 
         Ok(Self {
-            recv: dl_resp.into_body(),
+            recv,
+            _download_lease: download.lease,
             buffered_in: Bytes::new(),
             upload_tx: Some(PollSender::new(upload_tx)),
             max_chunk: max_each_post_bytes.clamp(1024, 1024 * 1024),
@@ -1017,45 +1160,19 @@ impl XhttpH2Stream {
         download_path: &str,
         padding: &AdaptivePaddingProfile,
     ) -> Result<Self> {
-        let session_id = generate_session_uuid();
-        let download_host = xhttp_authority(download_host);
-        let dl_base = normalize_xhttp_path(download_path);
-        let up_base = normalize_xhttp_path(upload_path);
+        Self::stream_up(
+            XhttpLeg::direct(upload_client, upload_host, upload_path, *padding),
+            XhttpLeg::direct(download_client, download_host, download_path, *padding),
+        )
+        .await
+    }
 
-        let dl_req = http::Request::builder()
-            .method("GET")
-            .uri(format!("https://{download_host}{dl_base}/{session_id}"))
-            .header("x-padding", padding.generate_header_value())
-            .header("user-agent", XHTTP_UA)
-            .body(())
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up get build: {err}")))?;
-        let mut ready_dl = download_client
-            .ready()
-            .await
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up dl ready: {err}")))?;
-        let (dl_resp_fut, _) = ready_dl
-            .send_request(dl_req, true)
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up dl send: {err}")))?;
-
-        let upload_host = xhttp_authority(upload_host);
-        let up_req = http::Request::builder()
-            .method("POST")
-            .uri(format!("https://{upload_host}{up_base}/{session_id}"))
-            .header("x-padding", padding.generate_header_value())
-            .header("content-type", "application/octet-stream")
-            .header("user-agent", XHTTP_UA)
-            .body(())
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up post build: {err}")))?;
-        let mut ready_up = upload_client
-            .ready()
-            .await
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up up ready: {err}")))?;
-        let (up_resp_fut, send) = ready_up
-            .send_request(up_req, false)
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up up send: {err}")))?;
+    async fn stream_up(mut upload: XhttpLeg, mut download: XhttpLeg) -> Result<Self> {
+        let suffix = format!("/{}", generate_session_uuid());
+        let (down, _) = download.request(http::Method::GET, &suffix).await?;
+        let (up, send) = upload.request(http::Method::POST, &suffix).await?;
         tokio::spawn(async move {
-            if let Ok(resp) = up_resp_fut.await {
-                let mut body = resp.into_body();
+            if let Ok(mut body) = response_body(up).await {
                 while let Some(Ok(chunk)) = body.data().await {
                     if body.flow_control().release_capacity(chunk.len()).is_err() {
                         break;
@@ -1063,21 +1180,11 @@ impl XhttpH2Stream {
                 }
             }
         });
-
-        let dl_resp = dl_resp_fut
-            .await
-            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up dl resp: {err}")))?;
-        if !dl_resp.status().is_success() {
-            return Err(ZurvanError::Protocol(format!(
-                "xhttp stream-up download returned HTTP {}",
-                dl_resp.status()
-            )));
-        }
-
         Ok(Self {
             send,
-            recv: dl_resp.into_body(),
+            recv: response_body(down).await?,
             buffered_in: Bytes::new(),
+            _leases: [upload.lease, download.lease],
         })
     }
 
@@ -1089,42 +1196,9 @@ impl XhttpH2Stream {
         padding: &AdaptivePaddingProfile,
         max_each_post_bytes: Option<usize>,
     ) -> Result<zurvan_common::BoxedStream> {
-        match mode.resolve_h2(false) {
-            XhttpMode::StreamOne | XhttpMode::Auto => {
-                Ok(Box::new(Self::connect(io, host, path, padding).await?))
-            }
-            XhttpMode::StreamUp => {
-                let client = h2_client_handshake(io).await?;
-                Ok(Box::new(
-                    Self::connect_stream_up_h2(
-                        client.clone(),
-                        client,
-                        host,
-                        path,
-                        host,
-                        path,
-                        padding,
-                    )
-                    .await?,
-                ))
-            }
-            XhttpMode::PacketUp => {
-                let client = h2_client_handshake(io).await?;
-                Ok(Box::new(
-                    XhttpPacketUpStream::connect_h2(
-                        client.clone(),
-                        client,
-                        host,
-                        path,
-                        host,
-                        path,
-                        *padding,
-                        max_each_post_bytes.unwrap_or(1024 * 1024),
-                    )
-                    .await?,
-                ))
-            }
-        }
+        XhttpLeg::direct(h2_client_handshake(io).await?, host, path, *padding)
+            .connect(None, mode, max_each_post_bytes)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1145,33 +1219,18 @@ impl XhttpH2Stream {
     {
         let up_client = h2_client_handshake(upload_io).await?;
         let dl_client = h2_client_handshake(download_io).await?;
-        match mode.resolve_h2(true) {
-            XhttpMode::PacketUp => Ok(Box::new(
-                XhttpPacketUpStream::connect_h2(
-                    up_client,
+        XhttpLeg::direct(up_client, upload_host, upload_path, *padding)
+            .connect(
+                Some(XhttpLeg::direct(
                     dl_client,
-                    upload_host,
-                    upload_path,
                     download_host,
                     download_path,
                     *padding,
-                    max_each_post_bytes.unwrap_or(1024 * 1024),
-                )
-                .await?,
-            )),
-            _ => Ok(Box::new(
-                Self::connect_stream_up_h2(
-                    up_client,
-                    dl_client,
-                    upload_host,
-                    upload_path,
-                    download_host,
-                    download_path,
-                    padding,
-                )
-                .await?,
-            )),
-        }
+                )),
+                mode,
+                max_each_post_bytes,
+            )
+            .await
     }
 }
 
@@ -1309,7 +1368,7 @@ fn reject(mut response: h2::server::SendResponse<Bytes>, status: u16) {
     }
 }
 
-type PeerDial = Arc<
+pub type PeerDial = Arc<
     dyn Fn() -> zurvan_common::BoxFuture<'static, Result<zurvan_common::BoxedStream>> + Send + Sync,
 >;
 
@@ -1317,6 +1376,7 @@ type PeerDial = Arc<
 pub enum XhttpPair {
     Upload(http::HeaderValue),
     Download {
+        path: String,
         credential: http::HeaderValue,
         host: String,
         dial: PeerDial,
@@ -1481,6 +1541,7 @@ pub async fn serve_paired_h2<S: zurvan_common::ProxyStream>(
         if suffix.is_empty() && req.method() == http::Method::POST {
             if let Ok(send) = respond.send_response(ok()?, false) {
                 dispatch(Box::new(XhttpH2Stream {
+                    _leases: [None, None],
                     send,
                     recv: req.into_body(),
                     buffered_in: Bytes::new(),
@@ -1509,6 +1570,7 @@ pub async fn serve_paired_h2<S: zurvan_common::ProxyStream>(
         }
         let id = id.to_owned();
         if let Some(XhttpPair::Download {
+            path: peer_path,
             credential,
             host,
             dial,
@@ -1521,9 +1583,10 @@ pub async fn serve_paired_h2<S: zurvan_common::ProxyStream>(
                 reject(respond, 405);
                 continue;
             }
+            let peer_base = normalize_xhttp_path(peer_path);
             let Ok(forward) = http::Request::builder()
                 .method("GET")
-                .uri(format!("https://{host}{base}/{id}"))
+                .uri(format!("https://{host}{peer_base}/{id}"))
                 .header(PEER_HEADER, credential.clone())
                 .body(())
             else {
@@ -1666,7 +1729,10 @@ fn handle_post(
             }
         });
     } else {
-        let Ok(headers) = http::Response::builder().status(http::StatusCode::OK).body(()) else {
+        let Ok(headers) = http::Response::builder()
+            .status(http::StatusCode::OK)
+            .body(())
+        else {
             return;
         };
         let Ok(mut response) = up_respond.send_response(headers, false) else {
@@ -1701,6 +1767,280 @@ fn handle_post(
 #[cfg(test)]
 mod pair_tests {
     use super::*;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[derive(Debug)]
+    struct Observation {
+        uri: http::Uri,
+        padding: usize,
+        connection: usize,
+    }
+
+    fn observe_dial(tx: mpsc::UnboundedSender<Observation>) -> PeerDial {
+        let count = Arc::new(AtomicUsize::new(0));
+        Arc::new(move || {
+            let connection = count.fetch_add(1, Ordering::Relaxed);
+            let tx = tx.clone();
+            Box::pin(async move {
+                let (client, server) = tokio::io::duplex(16 * 1024);
+                tokio::spawn(async move {
+                    let mut server = h2::server::handshake(server).await.unwrap();
+                    let mut bodies = Vec::new();
+                    while let Some(Ok((req, mut respond))) = server.accept().await {
+                        let uri = req.uri().clone();
+                        let referer = req.headers()["referer"].to_str().unwrap();
+                        let (path, padding) = referer.split_once("?x_padding=").unwrap();
+                        assert_eq!(uri.host(), path.parse::<http::Uri>().unwrap().host());
+                        tx.send(Observation {
+                            uri,
+                            padding: padding.len(),
+                            connection,
+                        })
+                        .unwrap();
+                        let send = respond
+                            .send_response(http::Response::new(()), false)
+                            .unwrap();
+                        bodies.push((req.into_body(), send));
+                    }
+                });
+                Ok(Box::new(client) as zurvan_common::BoxedStream)
+            })
+        })
+    }
+
+    fn options(pad: u32, concurrency: usize, requests: usize) -> XhttpOptions {
+        XhttpOptions {
+            padding: AdaptivePaddingProfile {
+                range: Some((pad, pad)),
+                ..AdaptivePaddingProfile::default()
+            },
+            pool: Some(Arc::new(XmuxPool::new(XmuxConfig {
+                max_concurrency: concurrency,
+                max_connections: 0,
+                h_max_request_times: requests,
+                ..XmuxConfig::default()
+            }))),
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_headers_and_concurrency_on_each_leg() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (up_dial, down_dial) = (observe_dial(tx.clone()), observe_dial(tx));
+            let (up, down) = (options(150, 4, 0), options(900, 1, 0));
+            let mut clients = Vec::new();
+            for connection in 0..3 {
+                let a = XhttpLeg::dial("up.test", "/up", &up, up_dial.clone())
+                    .await
+                    .unwrap();
+                let b = XhttpLeg::dial("down.test", "/down", &down, down_dial.clone())
+                    .await
+                    .unwrap();
+                clients.push(a.connect(Some(b), XhttpMode::StreamUp, None).await.unwrap());
+                let mut requests = [rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+                requests.sort_by_key(|r| r.padding);
+                let [a, b] = requests;
+                assert_eq!(a.uri.host(), Some("up.test"));
+                assert_eq!(b.uri.host(), Some("down.test"));
+                assert_eq!(
+                    a.uri.path().strip_prefix("/up/").unwrap(),
+                    b.uri.path().strip_prefix("/down/").unwrap()
+                );
+                assert_eq!((a.padding, b.padding), (150, 900));
+                assert_eq!((a.connection, b.connection), (0, connection));
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn packet_up_rotates_only_upload_on_request_limit() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let a = XhttpLeg::dial(
+                "up.test",
+                "/up",
+                &options(200, 4, 2),
+                observe_dial(tx.clone()),
+            )
+            .await
+            .unwrap();
+            let b = XhttpLeg::dial("down.test", "/down", &options(700, 4, 1), observe_dial(tx))
+                .await
+                .unwrap();
+            let mut client = a.connect(Some(b), XhttpMode::PacketUp, None).await.unwrap();
+            let get = rx.recv().await.unwrap();
+            assert_eq!(get.padding, 700);
+            let id = get.uri.path().strip_prefix("/down/").unwrap();
+            for seq in 0..5 {
+                client.write_all(b"payload").await.unwrap();
+                let request = rx.recv().await.unwrap();
+                assert_eq!(request.uri.path(), format!("/up/{id}/{seq}"));
+                assert_eq!(request.padding, 200);
+                assert_eq!(request.connection, seq / 2);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn different_paths_reuse_the_authenticated_peer_link() {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let registry = XhttpSessionRegistry::new(XhttpConfig::default());
+            let credential = http::HeaderValue::from_static("test-only");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let owner: PeerDial = Arc::new(move || {
+                let tx = tx.clone();
+                let registry = registry.clone();
+                let pair = Some(XhttpPair::Upload(credential.clone()));
+                Box::pin(async move {
+                    let (client, server) = tokio::io::duplex(8192);
+                    tokio::spawn(serve_paired_h2(
+                        server,
+                        "/owner",
+                        registry,
+                        pair,
+                        move |io| {
+                            tx.send(io).unwrap();
+                        },
+                    ));
+                    Ok(Box::new(client) as zurvan_common::BoxedStream)
+                })
+            });
+            let count = Arc::new(AtomicUsize::new(0));
+            let relay_dials = count.clone();
+            let relay = owner.clone();
+            let pair = XhttpPair::Download {
+                path: "/owner/".into(),
+                host: "owner.test".into(),
+                credential: http::HeaderValue::from_static("test-only"),
+                dial: Arc::new(move || {
+                    relay_dials.fetch_add(1, Ordering::Relaxed);
+                    relay()
+                }),
+            };
+            let edge: PeerDial = Arc::new(move || {
+                let pair = pair.clone();
+                Box::pin(async move {
+                    let (client, server) = tokio::io::duplex(8192);
+                    tokio::spawn(serve_paired_h2(
+                        server,
+                        "/edge",
+                        XhttpSessionRegistry::new(XhttpConfig::default()),
+                        Some(pair),
+                        |_| unreachable!(),
+                    ));
+                    Ok(Box::new(client) as zurvan_common::BoxedStream)
+                })
+            });
+            let (up, down) = (options(100, 5, 0), options(600, 5, 0));
+            let mut sessions = Vec::new();
+            for mode in [
+                XhttpMode::StreamUp,
+                XhttpMode::PacketUp,
+                XhttpMode::StreamUp,
+            ] {
+                let a = XhttpLeg::dial("owner.test", "/owner", &up, owner.clone())
+                    .await
+                    .unwrap();
+                let b = XhttpLeg::dial("edge.test", "/edge", &down, edge.clone())
+                    .await
+                    .unwrap();
+                sessions.push((
+                    a.connect(Some(b), mode, None).await.unwrap(),
+                    rx.recv().await.unwrap(),
+                ));
+            }
+            for (i, (mut client, mut server)) in sessions.into_iter().enumerate() {
+                client.write_u32(i as u32).await.unwrap();
+                assert_eq!(server.read_u32().await.unwrap(), i as u32);
+                server.write_u32(i as u32 + 4).await.unwrap();
+                assert_eq!(client.read_u32().await.unwrap(), i as u32 + 4);
+            }
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn mock_h2() -> Result<h2::client::SendRequest<Bytes>> {
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut server = h2::server::handshake(server).await.unwrap();
+            while let Some(Ok(_)) = server.accept().await {}
+        });
+        h2_client_handshake(client).await
+    }
+
+    #[tokio::test]
+    async fn xmux_rotates_after_session_limit_or_age() {
+        let pool = XmuxPool::from_ranges(XmuxRanges {
+            max_connections: (1, 1),
+            max_concurrency: (0, 0),
+            c_max_reuse_times: (2, 2),
+            h_max_request_times: (10, 15),
+            h_max_reusable_secs: (60, 90),
+        });
+        let a = pool.acquire_lease(mock_h2).await.unwrap();
+        let b = pool.acquire_lease(mock_h2).await.unwrap();
+        assert!(Arc::ptr_eq(&a.entry, &b.entry));
+        assert!((8..=13).contains(&a.entry.requests_left.load(Ordering::Acquire)));
+        let c = pool.acquire_lease(mock_h2).await.unwrap();
+        assert!(!Arc::ptr_eq(&a.entry, &c.entry));
+        assert!((60..=90).contains(&c.entry.max_age));
+        drop(c);
+        Arc::get_mut(&mut pool.entries.lock().await[0])
+            .unwrap()
+            .created -= Duration::from_secs(91);
+        let d = pool.acquire_lease(mock_h2).await.unwrap();
+        assert_eq!(d.entry.uses.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn xmux_holds_capacity_until_lease_drop() {
+        let pool = XmuxPool::new(XmuxConfig {
+            max_connections: 1,
+            max_concurrency: 1,
+            ..XmuxConfig::default()
+        });
+        let active = pool.acquire_lease(mock_h2).await.unwrap();
+        let mut pending = std::pin::pin!(pool.acquire_lease(mock_h2));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut pending)
+                .await
+                .is_err()
+        );
+        drop(active);
+        let _next = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pool.active_connections().await, 1);
+    }
+
+    #[tokio::test]
+    async fn xhttp_default_request_uses_referer_padding() {
+        let (client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move {
+            let mut server = h2::server::handshake(server).await.unwrap();
+            let (req, _) = server.accept().await.unwrap().unwrap();
+            let referer = req.headers()["referer"].to_str().unwrap();
+            let padding = referer.split_once("?x_padding=").unwrap().1;
+            assert!((100..=1000).contains(&padding.len()));
+        });
+        let _ = XhttpH2Stream::connect(
+            client,
+            "edge.test",
+            "/x",
+            &AdaptivePaddingProfile::default(),
+        )
+        .await;
+        task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn pair_denies_wrong_peer_duplicate_download_and_wrong_leg() {

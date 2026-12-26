@@ -293,6 +293,7 @@ impl TrojanOutbound {
                 server_name,
                 public_key_b64,
                 short_id_hex,
+                ..
             } => {
                 let decoded = URL_SAFE_NO_PAD
                     .decode(public_key_b64.trim())

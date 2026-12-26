@@ -6,7 +6,7 @@ use crate::schema::{
     Hysteria2ObfsConfig, InboundConfig, InboundSettings, NoResponseFallbackConfig, OutboundConfig,
     OutboundFinalmaskConfig, OutboundSettings, OutboundSockoptConfig, RealityClientConfig,
     RouteConfig, RouteRuleConfig, RuleAction, RuleSetConfig, TlsClientConfig, TransportConfig,
-    XhttpDownloadSettings, XmuxSettings,
+    XhttpDownloadSettings, XhttpPadding, XmuxSettings,
 };
 use crate::secret::SecretString;
 
@@ -826,12 +826,16 @@ fn convert_xray(root: &Value) -> Result<ConversionResult, ConfigError> {
                     mode: BlockMode::Silent,
                 },
                 "vless" => {
-                    let vnext = item.pointer("/settings/vnext/0").ok_or_else(|| {
-                        compat_err(format!("Xray VLESS '{tag}' missing settings.vnext[0]"))
-                    })?;
-                    let user = vnext.pointer("/users/0").ok_or_else(|| {
-                        compat_err(format!("Xray VLESS '{tag}' missing users[0]"))
-                    })?;
+                    let vnext = item
+                        .pointer("/settings/vnext/0")
+                        .or_else(|| item.get("settings").filter(|s| s.get("address").is_some()))
+                        .ok_or_else(|| {
+                            compat_err(format!("Xray VLESS '{tag}' missing endpoint"))
+                        })?;
+                    let user = vnext
+                        .pointer("/users/0")
+                        .or_else(|| vnext.get("id").map(|_| vnext))
+                        .ok_or_else(|| compat_err(format!("Xray VLESS '{tag}' missing user")))?;
                     let stream = item.get("streamSettings");
                     OutboundSettings::Vless {
                         server: str_field(vnext, "address")?,
@@ -848,7 +852,7 @@ fn convert_xray(root: &Value) -> Result<ConversionResult, ConfigError> {
                             .filter(|s| !s.is_empty() && *s != "none")
                             .map(SecretString::new),
                         tls: parse_xray_tls(stream),
-                        transport: parse_xray_transport(stream),
+                        transport: parse_xray_transport(stream)?,
                     }
                 }
                 "trojan" => {
@@ -860,7 +864,7 @@ fn convert_xray(root: &Value) -> Result<ConversionResult, ConfigError> {
                         server_port: port_field(srv, "port")?,
                         password: SecretString::new(str_field(srv, "password")?),
                         tls: parse_xray_tls(item.get("streamSettings")),
-                        transport: parse_xray_transport(item.get("streamSettings")),
+                        transport: parse_xray_transport(item.get("streamSettings"))?,
                     }
                 }
                 "shadowsocks" => {
@@ -1055,38 +1059,27 @@ fn parse_xray_tls(stream: Option<&Value>) -> Option<TlsClientConfig> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_xray_transport(stream: Option<&Value>) -> Option<TransportConfig> {
-    let s = stream?;
-    match s.get("network").and_then(Value::as_str) {
+fn parse_xray_transport(stream: Option<&Value>) -> Result<Option<TransportConfig>, ConfigError> {
+    let Some(s) = stream else {
+        return Ok(None);
+    };
+    let transport = match s
+        .get("network")
+        .or_else(|| s.get("method"))
+        .and_then(Value::as_str)
+    {
         Some("xhttp" | "splithttp") => {
             let x = s
                 .get("xhttpSettings")
-                .or_else(|| s.get("splithttpSettings"));
-            let extra = x.and_then(|v| v.get("extra"));
-            let (sc_max, xmux, dl_from_extra) = parse_xhttp_extra_value(extra);
-            let dl_top = x
-                .and_then(|v| v.get("downloadSettings"))
-                .and_then(parse_xhttp_download_settings);
-            Some(TransportConfig::Xhttp {
-                path: x
-                    .and_then(|v| v.get("path"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                host: x
-                    .and_then(|v| v.get("host"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                mode: x
-                    .and_then(|v| v.get("mode"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                sc_max_each_post_bytes: sc_max.or_else(|| {
-                    x.and_then(|v| v.get("scMaxEachPostBytes"))
-                        .and_then(parse_range_or_usize)
-                }),
-                xmux,
-                download_settings: dl_top.or(dl_from_extra).map(Box::new),
-            })
+                .or_else(|| s.get("splithttpSettings"))
+                .unwrap_or(&Value::Null);
+            let field = |name| x.get(name).and_then(Value::as_str).map(str::to_owned);
+            Some(parse_xhttp_transport(
+                x,
+                field("path"),
+                field("host"),
+                field("mode"),
+            )?)
         }
         Some("ws") => {
             let w = s.get("wsSettings");
@@ -1115,7 +1108,7 @@ fn parse_xray_transport(stream: Option<&Value>) -> Option<TransportConfig> {
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.eq_ignore_ascii_case("http"));
             if !is_http {
-                return None;
+                return Ok(None);
             }
             let req = hdr.and_then(|h| h.get("request"));
             let path = req
@@ -1203,7 +1196,8 @@ fn parse_xray_transport(stream: Option<&Value>) -> Option<TransportConfig> {
             })
         }
         _ => None,
-    }
+    };
+    Ok(transport)
 }
 
 fn parse_duration_secs(s: &str) -> Option<u64> {
@@ -1517,11 +1511,45 @@ fn parse_range_or_u64(v: &Value) -> Option<u64> {
     None
 }
 
-pub(crate) fn parse_xhttp_download_settings(v: &Value) -> Option<XhttpDownloadSettings> {
-    let obj = v.as_object()?;
+fn xhttp_field<'a>(settings: &'a Value, key: &str) -> Option<&'a Value> {
+    settings
+        .get("extra")
+        .and_then(|v| v.get(key))
+        .or_else(|| settings.get(key))
+}
+
+fn xhttp_options(
+    settings: &Value,
+) -> Result<(Option<XhttpPadding>, Option<XmuxSettings>), ConfigError> {
+    let padding = xhttp_field(settings, "xPaddingBytes")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| compat_err("invalid xPaddingBytes")))
+        .transpose()?;
+    let xmux = xhttp_field(settings, "xmux")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| compat_err("invalid XHTTP xmux")))
+        .transpose()?;
+    Ok((padding, xmux))
+}
+
+fn parse_xhttp_download_settings(v: &Value) -> Result<XhttpDownloadSettings, ConfigError> {
+    let invalid = || compat_err("invalid XHTTP downloadSettings");
+    let obj = v.as_object().ok_or_else(invalid)?;
+    if obj
+        .get("network")
+        .or_else(|| obj.get("method"))
+        .is_some_and(|n| n != "xhttp" && n != "splithttp")
+        || obj
+            .get("port")
+            .or_else(|| obj.get("server_port"))
+            .is_some_and(|n| {
+                !n.is_null() && !n.as_u64().is_some_and(|port| (1..=65535).contains(&port))
+            })
+    {
+        return Err(invalid());
+    }
     let x = obj
         .get("xhttpSettings")
         .or_else(|| obj.get("splithttpSettings"));
+    let (x_padding_bytes, xmux) = xhttp_options(x.unwrap_or(v))?;
     let tls = parse_xray_tls(Some(v));
     let server = obj
         .get("address")
@@ -1548,10 +1576,12 @@ pub(crate) fn parse_xhttp_download_settings(v: &Value) -> Option<XhttpDownloadSe
         .or_else(|| obj.get("mode"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if server.is_none() && host.is_none() && path.is_none() && tls.is_none() {
-        return None;
+    if server.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err(invalid());
     }
-    Some(XhttpDownloadSettings {
+    Ok(XhttpDownloadSettings {
+        x_padding_bytes,
+        xmux,
         server,
         server_port,
         host,
@@ -1561,32 +1591,27 @@ pub(crate) fn parse_xhttp_download_settings(v: &Value) -> Option<XhttpDownloadSe
     })
 }
 
-pub(crate) fn parse_xhttp_extra_value(
-    extra: Option<&Value>,
-) -> (
-    Option<usize>,
-    Option<XmuxSettings>,
-    Option<XhttpDownloadSettings>,
-) {
-    let Some(obj) = extra.and_then(Value::as_object) else {
-        return (None, None, None);
-    };
-    let sc_max = obj
-        .get("scMaxEachPostBytes")
-        .and_then(parse_range_or_usize);
-    let xmux = obj.get("xmux").and_then(Value::as_object).map(|x| {
-        XmuxSettings {
-            max_concurrency: x.get("maxConcurrency").and_then(parse_range_or_usize),
-            max_connections: x.get("maxConnections").and_then(parse_range_or_usize),
-            c_max_reuse_times: x.get("cMaxReuseTimes").and_then(parse_range_or_usize),
-            h_max_request_times: x.get("hMaxRequestTimes").and_then(parse_range_or_usize),
-            h_max_reusable_secs: x.get("hMaxReusableSecs").and_then(parse_range_or_u64),
-        }
-    });
-    let download = obj
-        .get("downloadSettings")
-        .and_then(parse_xhttp_download_settings);
-    (sc_max, xmux, download)
+pub(crate) fn parse_xhttp_transport(
+    settings: &Value,
+    path: Option<String>,
+    host: Option<String>,
+    mode: Option<String>,
+) -> Result<TransportConfig, ConfigError> {
+    let (x_padding_bytes, xmux) = xhttp_options(settings)?;
+    let download_settings = xhttp_field(settings, "downloadSettings")
+        .map(parse_xhttp_download_settings)
+        .transpose()?
+        .map(Box::new);
+    Ok(TransportConfig::Xhttp {
+        path,
+        host,
+        mode,
+        sc_max_each_post_bytes: xhttp_field(settings, "scMaxEachPostBytes")
+            .and_then(parse_range_or_usize),
+        x_padding_bytes,
+        xmux,
+        download_settings,
+    })
 }
 
 fn parse_xray_sockopt(sockopt: Option<&Value>) -> Option<OutboundSockoptConfig> {

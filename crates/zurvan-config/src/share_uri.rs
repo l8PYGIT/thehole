@@ -69,6 +69,62 @@ fn push_tls_query(tls: &TlsClientConfig, q: &mut Vec<String>, include_security: 
     }
 }
 
+fn write_xhttp_options(
+    value: &mut serde_json::Value,
+    padding: Option<crate::XhttpPadding>,
+    xmux: Option<&crate::XmuxSettings>,
+) {
+    use serde_json::json;
+
+    if let Some(padding) = padding {
+        value["xPaddingBytes"] = json!(padding);
+    }
+    if let Some(xmux) = xmux {
+        let mut settings = json!({});
+        for (name, limit) in [
+            ("maxConnections", xmux.max_connections),
+            ("maxConcurrency", xmux.max_concurrency),
+            ("cMaxReuseTimes", xmux.c_max_reuse_times),
+            ("hMaxRequestTimes", xmux.h_max_request_times),
+            ("hMaxReusableSecs", xmux.h_max_reusable_secs),
+        ] {
+            if let Some(limit) = limit {
+                settings[name] = json!(limit);
+            }
+        }
+        value["xmux"] = settings;
+    }
+}
+
+fn xhttp_download_settings(dl: &crate::schema::XhttpDownloadSettings) -> serde_json::Value {
+    use serde_json::json;
+    let mut endpoint = json!({
+        "network": "xhttp", "address": dl.server, "port": dl.server_port,
+        "xhttpSettings": {"host": dl.host, "path": dl.path, "mode": dl.mode}
+    });
+    if let Some(tls) = dl.tls.as_ref().filter(|t| t.enabled) {
+        if let Some(r) = tls.reality.as_ref().filter(|r| r.enabled) {
+            endpoint["security"] = json!("reality");
+            endpoint["realitySettings"] = json!({
+                "serverName": tls.server_name, "fingerprint": tls.fingerprint,
+                "publicKey": r.public_key, "shortId": r.short_id.as_ref().map(SecretString::expose)
+            });
+        } else {
+            endpoint["security"] = json!("tls");
+            endpoint["tlsSettings"] = json!({
+                "serverName": tls.server_name, "fingerprint": tls.fingerprint,
+                "alpn": tls.alpn, "allowInsecure": tls.insecure
+            });
+        }
+    }
+    write_xhttp_options(
+        &mut endpoint["xhttpSettings"],
+        dl.x_padding_bytes,
+        dl.xmux.as_ref(),
+    );
+    endpoint
+}
+
 fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
     match transport {
         TransportConfig::XhttpPair { .. } => {}
@@ -118,8 +174,10 @@ fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
             mode,
             download_settings,
             sc_max_each_post_bytes,
-            ..
+            x_padding_bytes,
+            xmux,
         } => {
+            use serde_json::json;
             q.push("type=xhttp".to_owned());
             if let Some(p) = path {
                 q.push(format!("path={}", percent_encode(p)));
@@ -130,24 +188,15 @@ fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
             if let Some(m) = mode {
                 q.push(format!("mode={}", percent_encode(m)));
             }
+            let mut extra = json!({});
+            write_xhttp_options(&mut extra, *x_padding_bytes, xmux.as_ref());
+            if let Some(n) = sc_max_each_post_bytes {
+                extra["scMaxEachPostBytes"] = json!(n);
+            }
             if let Some(dl) = download_settings {
-                use serde_json::json;
-                let mut d = json!({"network":"xhttp","address":dl.server,"port":dl.server_port,
-                    "xhttpSettings":{"host":dl.host,"path":dl.path,"mode":dl.mode}});
-                if let Some(tls) = dl.tls.as_ref().filter(|t| t.enabled) {
-                    if let Some(r) = tls.reality.as_ref().filter(|r| r.enabled) {
-                        d["security"] = json!("reality");
-                        d["realitySettings"] = json!({"serverName":tls.server_name,"fingerprint":tls.fingerprint,
-                            "publicKey":r.public_key,"shortId":r.short_id.as_ref().map(|v|v.expose())});
-                    } else {
-                        d["security"] = json!("tls");
-                        d["tlsSettings"] = json!({"serverName":tls.server_name,"fingerprint":tls.fingerprint,"alpn":tls.alpn,"allowInsecure":tls.insecure});
-                    }
-                }
-                let mut extra = json!({"downloadSettings":d});
-                if let Some(n) = sc_max_each_post_bytes {
-                    extra["scMaxEachPostBytes"] = json!(n);
-                }
+                extra["downloadSettings"] = xhttp_download_settings(dl);
+            }
+            if extra.as_object().is_some_and(|o| !o.is_empty()) {
                 q.push(format!("extra={}", percent_encode(&extra.to_string())));
             }
         }
@@ -366,41 +415,30 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
         })
     };
 
-    if matches!(
+    let xhttp = if matches!(
         params.get("type").map(String::as_str),
         Some("xhttp" | "splithttp")
-    ) && let Some(raw) = params.get("extra")
-    {
-        let extra: serde_json::Value =
-            serde_json::from_str(raw).map_err(|_| uri_err("invalid XHTTP extra"))?;
-        if let Some(d) = extra.get("downloadSettings")
-            && (crate::compat::parse_xhttp_download_settings(d).is_none()
-                || d.get("network")
-                    .is_some_and(|v| v != "xhttp" && v != "splithttp")
-                || d.get("port").is_some_and(|v| {
-                    !v.is_null() && !v.as_u64().is_some_and(|n| (1..=65535).contains(&n))
-                }))
-        {
-            return Err(uri_err("invalid XHTTP downloadSettings"));
-        }
-    }
+    ) {
+        let extra = params
+            .get("extra")
+            .map(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .map_err(|_| uri_err("invalid XHTTP extra"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Some(crate::compat::parse_xhttp_transport(
+            &extra,
+            params.get("path").cloned(),
+            params.get("host").cloned(),
+            params.get("mode").cloned(),
+        )?)
+    } else {
+        None
+    };
     let build_transport = || -> Option<TransportConfig> {
         match params.get("type").map(String::as_str) {
-            Some("xhttp" | "splithttp") => {
-                let extra_val = params
-                    .get("extra")
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
-                let (sc_max, xmux, dl) =
-                    crate::compat::parse_xhttp_extra_value(extra_val.as_ref());
-                Some(TransportConfig::Xhttp {
-                    path: params.get("path").cloned(),
-                    host: params.get("host").cloned(),
-                    mode: params.get("mode").cloned(),
-                    sc_max_each_post_bytes: sc_max,
-                    xmux,
-                    download_settings: dl.map(Box::new),
-                })
-            }
+            Some("xhttp" | "splithttp") => xhttp,
             Some("ws") => Some(TransportConfig::Ws {
                 path: params.get("path").cloned(),
                 host: params.get("host").cloned(),
@@ -875,6 +913,7 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
             host,
             mode: None,
             sc_max_each_post_bytes: None,
+            x_padding_bytes: None,
             xmux: None,
             download_settings: None,
         }),

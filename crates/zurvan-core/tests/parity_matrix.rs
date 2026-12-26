@@ -105,7 +105,7 @@ async fn phase1_xhttp_split_and_extra_config_parity() {
     };
     assert_eq!(mode.as_deref(), Some("packet-up"));
     assert_eq!(sc_max_each_post_bytes, Some(524_288));
-    assert_eq!(xmux.unwrap().max_concurrency, Some(8));
+    assert_eq!(xmux.unwrap().max_concurrency.unwrap().bounds(), (8, 8));
 
     let pad = AdaptivePaddingProfile::default();
     let (c_io, s_io) = tokio::io::duplex(64 * 1024);
@@ -465,7 +465,16 @@ final = "direct"
 "#;
     let check = |s: &str| zurvan_config::load_from_str(s, Some(zurvan_config::ConfigFormat::Toml));
     check(source).unwrap();
+    check(&source.replace(
+        "[inbounds.transport.peer]",
+        "[inbounds.transport.peer]\npath = \"/owner\"",
+    ))
+    .unwrap();
     for invalid in [
+        source.replace(
+            "[inbounds.transport.peer]",
+            "[inbounds.transport.peer]\npath = \"/owner?bad\"",
+        ),
         source.replace("enabled = true", "enabled = false"),
         source.replace("server_name =", "insecure = true\nserver_name ="),
         source.replace("download", "upload"),

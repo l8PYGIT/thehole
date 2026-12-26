@@ -131,8 +131,13 @@ impl VlessInbound {
                     | VlessSecurity::Reality { server_name, .. } => server_name.clone(),
                     _ => return Err(invalid()),
                 };
+                let crate::vless::VlessTransport::Xhttp { path, .. } = &cfg.transport else {
+                    return Err(invalid());
+                };
+                let path = path.clone();
                 let upstream = Arc::new(VlessOutbound::new(cfg)?);
                 XhttpPair::Download {
+                    path,
                     credential,
                     host,
                     dial: Arc::new(move || {

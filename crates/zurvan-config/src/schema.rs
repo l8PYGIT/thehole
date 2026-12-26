@@ -1027,24 +1027,81 @@ pub struct RealityClientConfig {
     pub short_id: Option<SecretString>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XhttpRange<const MAX: u32 = { i32::MAX as u32 }, const ALLOW_ZERO: bool = true> {
+    from: u32,
+    to: u32,
+}
+
+pub type XhttpPadding = XhttpRange<4096, false>;
+
+impl<const MAX: u32, const ALLOW_ZERO: bool> XhttpRange<MAX, ALLOW_ZERO> {
+    pub const fn bounds(self) -> (u32, u32) {
+        (self.from, self.to)
+    }
+}
+
+impl<const MAX: u32, const ALLOW_ZERO: bool> Serialize for XhttpRange<MAX, ALLOW_ZERO> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.from == self.to {
+            serializer.serialize_u32(self.from)
+        } else {
+            serializer.serialize_str(&format!("{}-{}", self.from, self.to))
+        }
+    }
+}
+
+impl<'de, const MAX: u32, const ALLOW_ZERO: bool> Deserialize<'de> for XhttpRange<MAX, ALLOW_ZERO> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            Fixed(u32),
+            Text(String),
+            Bounds { from: u32, to: u32 },
+        }
+        let (from, to) = match Input::deserialize(deserializer)? {
+            Input::Fixed(n) => (n, n),
+            Input::Text(raw) => {
+                let (left, right) = raw.split_once('-').unwrap_or((&raw, &raw));
+                let parse = |s: &str| s.trim().parse::<u32>().map_err(D::Error::custom);
+                (parse(left)?, parse(right)?)
+            }
+            Input::Bounds { from, to } => (from, to),
+        };
+        if (from == 0 && (!ALLOW_ZERO || to != 0)) || from > to || to > MAX {
+            return Err(D::Error::custom(format!(
+                "invalid XHTTP range, expected ordered values up to {MAX}"
+            )));
+        }
+        Ok(Self { from, to })
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct XmuxSettings {
-    #[serde(default)]
-    pub max_concurrency: Option<usize>,
-    #[serde(default)]
-    pub max_connections: Option<usize>,
-    #[serde(default)]
-    pub c_max_reuse_times: Option<usize>,
-    #[serde(default)]
-    pub h_max_request_times: Option<usize>,
-    #[serde(default)]
-    pub h_max_reusable_secs: Option<u64>,
+    #[serde(default, alias = "maxConcurrency")]
+    pub max_concurrency: Option<XhttpRange>,
+    #[serde(default, alias = "maxConnections")]
+    pub max_connections: Option<XhttpRange>,
+    #[serde(default, alias = "cMaxReuseTimes")]
+    pub c_max_reuse_times: Option<XhttpRange>,
+    #[serde(default, alias = "hMaxRequestTimes")]
+    pub h_max_request_times: Option<XhttpRange>,
+    #[serde(default, alias = "hMaxReusableSecs")]
+    pub h_max_reusable_secs: Option<XhttpRange>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct XhttpDownloadSettings {
+    #[serde(default)]
+    pub x_padding_bytes: Option<XhttpPadding>,
+    #[serde(default)]
+    pub xmux: Option<XmuxSettings>,
     #[serde(default)]
     pub server: Option<String>,
     #[serde(default)]
@@ -1062,6 +1119,8 @@ pub struct XhttpDownloadSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct XhttpPeer {
+    #[serde(default)]
+    pub path: Option<String>,
     pub server: String,
     pub server_port: u16,
     pub tls: TlsClientConfig,
@@ -1085,6 +1144,8 @@ pub enum TransportConfig {
         mode: Option<String>,
         #[serde(default)]
         sc_max_each_post_bytes: Option<usize>,
+        #[serde(default)]
+        x_padding_bytes: Option<XhttpPadding>,
         #[serde(default)]
         xmux: Option<XmuxSettings>,
         #[serde(default)]

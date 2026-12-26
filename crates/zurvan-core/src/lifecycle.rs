@@ -1506,7 +1506,7 @@ fn spawn_live_inbound(
                     encryption: None,
                     security: security_for(Some(&p.tls), &p.server),
                     transport: VlessTransport::Xhttp {
-                        path: path.clone(),
+                        path: p.path.clone().unwrap_or_else(|| path.clone()),
                         host: p.tls.server_name.clone(),
                         mode: None,
                     },
@@ -2126,13 +2126,45 @@ fn worker_transport(path: &str, tls: bool, token: Option<&str>) -> Result<Server
     })
 }
 
+fn xhttp_options(
+    padding: Option<zurvan_config::XhttpPadding>,
+    xmux: Option<&zurvan_config::XmuxSettings>,
+) -> zurvan_transport::xhttp::XhttpOptions {
+    use zurvan_transport::xhttp::{AdaptivePaddingProfile, XhttpOptions, XmuxPool, XmuxRanges};
+    let pool = xmux.map(|x| {
+        let bounds = |v: Option<zurvan_config::XhttpRange>| {
+            v.map_or((0, 0), zurvan_config::XhttpRange::bounds)
+        };
+        Arc::new(XmuxPool::from_ranges(XmuxRanges {
+            max_connections: bounds(x.max_connections),
+            max_concurrency: bounds(x.max_concurrency),
+            c_max_reuse_times: bounds(x.c_max_reuse_times),
+            h_max_request_times: bounds(x.h_max_request_times),
+            h_max_reusable_secs: bounds(x.h_max_reusable_secs),
+        }))
+    });
+    XhttpOptions {
+        padding: AdaptivePaddingProfile {
+            range: padding.map(zurvan_config::XhttpPadding::bounds),
+            ..AdaptivePaddingProfile::default()
+        },
+        pool,
+    }
+}
+
 fn security_for(tls: Option<&zurvan_config::TlsClientConfig>, server: &str) -> VlessSecurity {
     match tls {
         Some(t) if t.enabled => {
+            let fingerprint = t
+                .fingerprint
+                .as_deref()
+                .and_then(zurvan_tls::BrowserProfile::parse)
+                .unwrap_or(zurvan_tls::BrowserProfile::ChromeLatest);
             if let Some(r) = &t.reality
                 && r.enabled
             {
                 VlessSecurity::Reality {
+                    fingerprint,
                     server_name: t.server_name.clone().unwrap_or_else(|| server.to_owned()),
                     public_key_b64: r.public_key.clone(),
                     short_id_hex: r
@@ -2143,6 +2175,7 @@ fn security_for(tls: Option<&zurvan_config::TlsClientConfig>, server: &str) -> V
                 }
             } else {
                 VlessSecurity::Tls {
+                    fingerprint,
                     server_name: t.server_name.clone().unwrap_or_else(|| server.to_owned()),
                     alpn: t.alpn.clone(),
                     insecure: t.insecure,
@@ -2499,6 +2532,8 @@ fn build_outbounds_full_with_statuses(
                 if let Some(TransportConfig::Xhttp {
                     download_settings,
                     sc_max_each_post_bytes,
+                    x_padding_bytes,
+                    xmux,
                     path,
                     mode,
                     ..
@@ -2549,7 +2584,14 @@ fn build_outbounds_full_with_statuses(
                             ..outbound
                         });
                     }
-                    vless_ob = vless_ob.with_xhttp(download, *sc_max_each_post_bytes)?;
+                    vless_ob = vless_ob
+                        .with_xhttp(download, *sc_max_each_post_bytes)?
+                        .with_xhttp_options(
+                            xhttp_options(*x_padding_bytes, xmux.as_ref()),
+                            download_settings
+                                .as_ref()
+                                .map(|dl| xhttp_options(dl.x_padding_bytes, dl.xmux.as_ref())),
+                        );
                 }
                 if let Some(detour_tag) = &ob.detour {
                     let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
@@ -2574,6 +2616,7 @@ fn build_outbounds_full_with_statuses(
                 let cipher = VmessSecurity::parse(cipher_name.as_deref().unwrap_or("auto"))?;
                 let sec = match tls {
                     Some(t) if t.enabled => VlessSecurity::Tls {
+                        fingerprint: zurvan_tls::BrowserProfile::ChromeLatest,
                         server_name: t.server_name.clone().unwrap_or_else(|| server.clone()),
                         alpn: t.alpn.clone(),
                         insecure: t.insecure,
@@ -2763,6 +2806,7 @@ fn build_outbounds_full_with_statuses(
                             && r.enabled
                         {
                             VlessSecurity::Reality {
+                                fingerprint: zurvan_tls::BrowserProfile::ChromeLatest,
                                 server_name: t
                                     .server_name
                                     .clone()
@@ -2776,6 +2820,7 @@ fn build_outbounds_full_with_statuses(
                             }
                         } else {
                             VlessSecurity::Tls {
+                                fingerprint: zurvan_tls::BrowserProfile::ChromeLatest,
                                 server_name: t
                                     .server_name
                                     .clone()
@@ -2786,6 +2831,7 @@ fn build_outbounds_full_with_statuses(
                         }
                     }
                     _ => VlessSecurity::Tls {
+                        fingerprint: zurvan_tls::BrowserProfile::ChromeLatest,
                         server_name: server.clone(),
                         alpn: Vec::new(),
                         insecure: false,
@@ -4923,5 +4969,33 @@ mod worker_tests {
         }
         let transport = worker_transport("/service", true, valid);
         assert!(!format!("{transport:?}").contains(&token));
+    }
+}
+
+#[cfg(test)]
+mod split_security_tests {
+    use super::{VlessSecurity, security_for};
+    use zurvan_tls::BrowserProfile;
+
+    #[test]
+    fn client_security_keeps_each_endpoints_browser_profile() -> Result<(), serde_json::Error> {
+        let up = serde_json::from_str(r#"{"fingerprint":"firefox"}"#)?;
+        let down =
+            serde_json::from_str(r#"{"fingerprint":"ios","reality":{"public_key":"sample"}}"#)?;
+        assert!(matches!(
+            security_for(Some(&up), "up.test"),
+            VlessSecurity::Tls {
+                fingerprint: BrowserProfile::FirefoxLatest,
+                ..
+            }
+        ));
+        assert!(matches!(
+            security_for(Some(&down), "down.test"),
+            VlessSecurity::Reality {
+                fingerprint: BrowserProfile::SafariIos,
+                ..
+            }
+        ));
+        Ok(())
     }
 }

@@ -42,7 +42,7 @@ zurvan reality-check www.example.com:443
 
 | Transport | Config `type` | Highlights |
 | :--- | :--- | :--- |
-| **XHTTP** | `xhttp` | Anti-leak split HTTP/2 & HTTP/3 CDN transport (`stream-one`, `stream-up`, `packet-up`) |
+| **XHTTP** | `xhttp` | Split-IP over HTTP/2 with `stream-up` or `packet-up`. Standalone XHTTP also supports `stream-one`. |
 | **WebSocket** | `ws` | RFC 6455 with 0-RTT `max_early_data` (`Sec-WebSocket-Protocol` / `?ed=2048`) |
 | **HTTPUpgrade** | `httpupgrade` | Lightweight `Upgrade: websocket` framing without WS frame overhead |
 | **gRPC** | `grpc` | HTTP/2 Gun protobuf framing (`service_name`, multi-mode) compatible with Xray-core |
@@ -74,3 +74,63 @@ Zurvan supports `sing-mux` v1 (`smux`, `yamux`, and `h2mux`) with optional paddi
 
 - **TCP ClientHello Fragmentation** (also accessible via `zurvan run --fragment`) splits initial TLS records across small randomized segments with configurable inter-segment jitter.
 - **UDP Wire Masking** obfuscates packet length and initial bytes (including Salamander and AmneziaWG-style junk packets).
+
+## Split XHTTP over HTTP/2
+
+Independent leg settings are available in the development build. See the [paired upgrade checklist](../RELEASE.md#unreleased-split-ip).
+
+A VLESS outbound can select a second endpoint for the download GET. Keep one session ID and one upload mode (`stream-up` or `packet-up`). Add the following tables to a VLESS outbound with verified TLS configured on the upload endpoint.
+
+```toml
+[outbounds.transport]
+type = "xhttp"
+mode = "stream-up"
+path = "/send"
+host = "up.example.org"
+x_padding_bytes = "150-900"
+
+[outbounds.transport.xmux]
+max_connections = 1
+c_max_reuse_times = "64-128"
+h_max_request_times = "600-900"
+h_max_reusable_secs = "1200-2400"
+
+[outbounds.transport.download_settings]
+server = "192.0.2.11"
+server_port = 8443
+host = "down.example.org"
+path = "/receive"
+x_padding_bytes = "150-900"
+
+[outbounds.transport.download_settings.xmux]
+max_concurrency = "4-8"
+c_max_reuse_times = "32-64"
+h_max_request_times = "400-700"
+h_max_reusable_secs = "900-1800"
+
+[outbounds.transport.download_settings.tls]
+enabled = true
+server_name = "down.example.org"
+alpn = ["h2"]
+```
+
+Download defaults to the upload port, path and TLS settings when those fields are absent. Supply the complete download TLS table to select a different identity. For REALITY include its client-side `tls.reality` table with the public key and short ID on the corresponding endpoint. Server private keys belong only on the node that terminates that connection.
+
+### Client option mapping
+
+Use the same names for each leg within a format. The TOML roots are `outbounds.transport` and its `download_settings` table. In Xray JSON use `streamSettings.xhttpSettings` and its `downloadSettings.xhttpSettings` object. The limits below describe the native client.
+
+| TOML | Xray JSON | Effect on one leg |
+| --- | --- | --- |
+| `xmux.max_connections` | `xmux.maxConnections` | Caps the number of pooled HTTP/2 connections. |
+| `xmux.max_concurrency` | `xmux.maxConcurrency` | Limits simultaneous active leases on one connection. |
+| `xmux.c_max_reuse_times` | `xmux.cMaxReuseTimes` | Retires a connection from the pool after this many leases. |
+| `xmux.h_max_request_times` | `xmux.hMaxRequestTimes` | Limits HTTP requests per connection. A single packet upload can use several POSTs. |
+| `xmux.h_max_reusable_secs` | `xmux.hMaxReusableSecs` | Limits the age in seconds for accepting new requests. |
+| `x_padding_bytes` | `xPaddingBytes` | Sets the client request padding length in bytes, from 1 through 4096. |
+
+Use a positive integer or an ordered range such as `"64-128"`. Use only one positive connection or concurrency cap per leg in Gozar. A zero native XMUX limit leaves that dimension uncapped. Leave generic Mux off. Each endpoint has a separate pool. The server does not require the client to choose a particular padding length.
+
+### Managed nodes
+
+With managed `xhttp-pair`, the download node listens on its own `inbounds.transport.path`. Its optional `inbounds.transport.peer.path` selects the upload node's path for authenticated forwarding. A missing peer path uses the local path. Upgrade the download node before configuring different paths. Only the upload node authenticates the end user and records application bytes.

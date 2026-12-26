@@ -77,6 +77,10 @@ flowchart LR
 
 ---
 
+## Split-IP در ساخت توسعه
+
+در [مرجع XHTTP روی HTTP/2](docs/transports-tls.md#split-xhttp-over-http2) نمونهٔ TOML و معادل گزینه‌های XMUX و پدینگ در Xray JSON آمده است. تنظیم مستقل هویت و مسیر دو نود در ساخت محلی آزمایش شده است. پیش از فعال‌سازی، [مراحل ارتقای هماهنگ](RELEASE.md#unreleased-split-ip) را بررسی کنید.
+
 ## پشتیبانی چندپلتفرمی
 
 | قابلیت | Linux | Windows | macOS | Android |

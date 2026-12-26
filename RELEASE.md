@@ -1,3 +1,9 @@
+## Unreleased Split-IP
+
+Local debug builds passed the two-node XHTTP checks in both upload modes. Independent options require matching Gozar, agents and cores. The archived release below predates these additions.
+
+Stage both nodes with shared settings first. After enabling [independent settings](docs/transports-tls.md#split-xhttp-over-http2), verify policy confirmation, client imports, a transfer and one usage record on the upload owner. Restart the download core and reconnect. Before downgrading, revert to the shared port, path and identity, clear unsupported options, confirm both nodes and refresh client profiles. Keep the current usage ledger. Packaged upgrade and rollback tests remain open.
+
 ## Paired release v0.2.0
 
 This build targets Linux x86_64 with glibc 2.39 or newer. Use the same version of [Gozar](https://github.com/theholecore/gozar/releases/tag/v0.2.0), its agent and [thehole](https://github.com/theholecore/thehole/releases/tag/v0.2.0). Download each archive and SHA256SUMS to a separate directory. Verify the archive before extraction. Checksums detect corruption and are unsigned.

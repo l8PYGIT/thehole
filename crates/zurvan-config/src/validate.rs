@@ -115,6 +115,11 @@ fn validate_inbound_settings(
                 peer,
             }) = transport
             {
+                let valid_path = |s: &str| {
+                    s.starts_with('/')
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+                };
                 let allowed = match (role.as_str(), peer.as_deref()) {
                     ("upload", None) => true,
                     ("download", Some(peer)) => {
@@ -125,6 +130,7 @@ fn validate_inbound_settings(
                                 .parse::<IpAddr>()
                                 .is_ok_and(|ip| !ip.is_multicast() && !ip.is_unspecified())
                             && peer.server_port > 0
+                            && peer.path.as_deref().is_none_or(valid_path)
                             && peer.tls.enabled
                             && !peer.tls.insecure
                             && peer.tls.server_name.as_deref().is_some_and(|s| {
@@ -137,10 +143,7 @@ fn validate_inbound_settings(
                 };
                 if !allowed
                     || !tls.as_ref().is_some_and(|t| t.enabled)
-                    || !path.starts_with('/')
-                    || !path
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+                    || !valid_path(path)
                     || token.len() != 64
                     || !token.expose().bytes().all(|c| c.is_ascii_hexdigit())
                     || token.expose().bytes().all(|c| c == b'0')
